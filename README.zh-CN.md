@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Resources/Brand/AppIcon-preview.png" width="96" alt="澄录图标">
+<img src="Resources/Brand/AppIcon.svg" width="96" alt="澄录图标">
 
 # 澄录（LucidRec）
 
@@ -8,7 +8,7 @@
 
 `Apple Silicon` · `macOS 15+` · `Qwen3-ASR-1.7B (MLX)` · `Apache-2.0`
 
-**[下载最新版本](https://github.com/JALin2000/LocalVerbatim/releases)** · [English](README.md)
+**[下载 v0.6.0 安装包（DMG）](https://github.com/JALin2000/LucidRec/releases/download/v0.6.0/LucidRec-0.6.0-mac-arm64.dmg)**（约 115 MB）· [更新说明](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) · [English](README.md)
 
 </div>
 
@@ -21,8 +21,6 @@
 >    ```sh
 >    xattr -dr com.apple.quarantine /Applications/LucidRec.app
 >    ```
->
-> *（注：如果下载的是早期的 v0.5.0 预览版 DMG，里面的应用名称仍为 `LocalVerbatim.app`。）*
 
 ---
 
@@ -99,14 +97,14 @@ Recordings/
 
 ## 问题反馈与建议
 
-遇到 Bug、有功能想法，或者觉得哪里用起来别扭，欢迎直接提 **[Issue](https://github.com/JALin2000/LocalVerbatim/issues)**（中英文都可以）。
+遇到 Bug、有功能想法，或者觉得哪里用起来别扭，欢迎直接提 **[Issue](https://github.com/JALin2000/LucidRec/issues)**（中英文都可以）。
 
 不需要按复杂格式填写，直接用大白话说一下遇到的问题，或者顺手贴张截图就行。唯一需要注意：**请不要在公开 Issue 中上传包含隐私的真实会议录音或逐字稿**。
 
 ## 源码构建与文档
 
 ```sh
-git clone https://github.com/JALin2000/LocalVerbatim.git && cd LocalVerbatim
+git clone https://github.com/JALin2000/LucidRec.git && cd LucidRec
 bash setup.command
 open LucidRec.app
 ```

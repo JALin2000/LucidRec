@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="Resources/Brand/AppIcon-preview.png" width="96" alt="LucidRec icon">
+<img src="Resources/Brand/AppIcon.svg" width="96" alt="LucidRec icon">
 
 # LucidRec
 
@@ -8,7 +8,7 @@
 
 `Apple Silicon` · `macOS 15+` · `Qwen3-ASR-1.7B (MLX)` · `Apache-2.0`
 
-**[Download Latest Release](https://github.com/JALin2000/LocalVerbatim/releases)** · [简体中文](README.zh-CN.md)
+**[Download v0.6.0 DMG](https://github.com/JALin2000/LucidRec/releases/download/v0.6.0/LucidRec-0.6.0-mac-arm64.dmg)** (~115 MB) · [Release Notes](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) · [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -21,8 +21,6 @@
 >    ```sh
 >    xattr -dr com.apple.quarantine /Applications/LucidRec.app
 >    ```
->
-> *(Note: If you download the earlier v0.5.0 preview DMG, its app bundle is still named `LocalVerbatim.app`.)*
 
 ---
 
@@ -99,14 +97,14 @@ Recordings/
 
 ## Feedback & Issues
 
-Found a bug, have a feature idea, or ran into something annoying? Just open an **[Issue](https://github.com/JALin2000/LocalVerbatim/issues)** in English or Chinese.
+Found a bug, have a feature idea, or ran into something annoying? Just open an **[Issue](https://github.com/JALin2000/LucidRec/issues)** in English or Chinese.
 
 No need for a strict template or exhaustive reproduction steps—describe what happened in plain words or drop in a screenshot, and we'll take it from there. The only ask: **please do not attach private meeting recordings or real transcripts** to public issues.
 
 ## Build from Source & Docs
 
 ```sh
-git clone https://github.com/JALin2000/LocalVerbatim.git && cd LocalVerbatim
+git clone https://github.com/JALin2000/LucidRec.git && cd LucidRec
 bash setup.command
 open LucidRec.app
 ```

@@ -8,11 +8,11 @@
 
 应用和一个模型合计建议预留至少 6 GB，另留下载工作文件和录音所需空间。独立安装包内含 Python 运行时，使用时不需要开发工具或账号。
 
-[GitHub v0.5.0 发布页](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1)提供旧版 LocalVerbatim 预览包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
+[GitHub v0.6.0 发布页](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0)提供澄录（LucidRec）预览安装包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
 
 ## 安装预览版 DMG
 
-1. 打开 DMG，将**澄录（LucidRec）**拖入**应用程序**，安装路径为 `/Applications/LucidRec.app`。若使用上方链接的 v0.5.0 预览版，请使用镜像中原名为 LocalVerbatim 的应用。
+1. 打开 DMG，将**澄录（LucidRec）**拖入**应用程序**，安装路径为 `/Applications/LucidRec.app`。
 2. 推出镜像，从应用程序中打开。
 3. 若 macOS 阻止打开预览版，请先确认它来自上述发布页或由自己构建。尝试打开后，可前往**系统设置 → 隐私与安全性 → 仍要打开**。[Apple 官方安全打开应用说明](https://support.apple.com/en-gb/102445)
 

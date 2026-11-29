@@ -262,7 +262,7 @@ struct RefinedSettingsView: View {
                 Text("Qwen3-ASR-1.7B · MLX").uiFont(11).foregroundStyle(.secondary)
                 Text(memorySafetyDescription(percent: settings.options.memoryLimitPercent)).uiFont(11).foregroundStyle(.secondary)
                 Button(tr("打开本地数据目录", "Open local data folder")) { NSWorkspace.shared.open(AppPaths.dataRoot) }
-                Link(tr("在 GitHub 查看源码和发行版", "View source and releases on GitHub"), destination: URL(string: "https://github.com/JALin2000/LocalVerbatim")!)
+                Link(tr("在 GitHub 查看源码和发行版", "View source and releases on GitHub"), destination: URL(string: "https://github.com/JALin2000/LucidRec")!)
                     .uiFont(11)
             }
         }

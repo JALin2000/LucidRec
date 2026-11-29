@@ -10,14 +10,14 @@
 - 在本地 APFS 卷运行打包脚本，其中使用了 macOS clonefile 文件复制。
 - 安装工具、依赖及可选下载模型时需要联网。源码包有意不包含模型和运行时。
 
-从 [JALin2000/LocalVerbatim](https://github.com/JALin2000/LocalVerbatim) 获取源码：
+从 [JALin2000/LucidRec](https://github.com/JALin2000/LucidRec) 获取源码：
 
 ```sh
-git clone https://github.com/JALin2000/LocalVerbatim.git
-cd LocalVerbatim
+git clone https://github.com/JALin2000/LucidRec.git
+cd LucidRec
 ```
 
-以下命令均在此目录执行，其中包含 `Package.swift` 和 `setup.command`。v0.5.0 提供明确标注未经公证的预览安装包，见[安装说明](INSTALL.zh-CN.md)。提交修改前请阅读[参与贡献](../CONTRIBUTING.md)。
+以下命令均在此目录执行，其中包含 `Package.swift` 和 `setup.command`。v0.6.0 提供明确标注未经公证的预览安装包，见[安装说明](INSTALL.zh-CN.md)。提交修改前请阅读[参与贡献](../CONTRIBUTING.md)。
 
 ## 开发版应用
 

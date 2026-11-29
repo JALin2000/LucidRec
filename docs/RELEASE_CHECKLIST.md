@@ -1,6 +1,6 @@
 # Release preparation / 发行准备
 
-This checklist separates the [0.5.0 unnotarized preview installer](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1) from Developer ID/notarized distribution. Open signing and wider-device checks are disclosed preview limitations.
+This checklist separates the [0.6.0 unnotarized preview installer](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) from Developer ID/notarized distribution. Open signing and wider-device checks are disclosed preview limitations.
 
 ## Source preparation
 

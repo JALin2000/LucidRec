@@ -8,11 +8,11 @@ Use an Apple Silicon Mac with macOS 15 or later. A 16 GB machine is recommended;
 
 Allow at least 6 GB for the app and one model, with additional space for download work files and recordings. A packaged app contains its own Python runtime. No developer tools or account are needed to use that package.
 
-The [v0.5.0 GitHub release](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1) contains the previous LocalVerbatim preview. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
+The [v0.6.0 GitHub release](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) provides the LucidRec preview installer. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
 
 ## Install the preview DMG
 
-1. Open the DMG and drag **LucidRec** to **Applications**. The app is installed at `/Applications/LucidRec.app`. For the linked v0.5.0 preview, use the LocalVerbatim app provided in that DMG.
+1. Open the DMG and drag **LucidRec** to **Applications**. The app is installed at `/Applications/LucidRec.app`.
 2. Eject the DMG and open the app from Applications.
 3. If macOS blocks the preview, confirm that you obtained it from the linked release or built it yourself. After trying to open it, go to **System Settings → Privacy & Security → Open Anyway**. [Apple’s instructions for opening apps safely](https://support.apple.com/en-gb/102445)
 

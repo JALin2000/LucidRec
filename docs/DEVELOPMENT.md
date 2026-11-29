@@ -10,14 +10,14 @@
 - A local APFS volume for packaging scripts that use macOS clonefile copies.
 - Internet access for tool/dependency installation and the optional model download. Models/runtime are intentionally absent from the source archive.
 
-Get the source from [JALin2000/LocalVerbatim](https://github.com/JALin2000/LocalVerbatim):
+Get the source from [JALin2000/LucidRec](https://github.com/JALin2000/LucidRec):
 
 ```sh
-git clone https://github.com/JALin2000/LocalVerbatim.git
-cd LocalVerbatim
+git clone https://github.com/JALin2000/LucidRec.git
+cd LucidRec
 ```
 
-Run the commands below from this directory, which contains `Package.swift` and `setup.command`. v0.5.0 has an explicitly unnotarized preview installer; see the [installation guide](INSTALL.md). See [Contributing](../CONTRIBUTING.md) before submitting changes.
+Run the commands below from this directory, which contains `Package.swift` and `setup.command`. v0.6.0 has an explicitly unnotarized preview installer; see the [installation guide](INSTALL.md). See [Contributing](../CONTRIBUTING.md) before submitting changes.
 
 ## Development app
 
