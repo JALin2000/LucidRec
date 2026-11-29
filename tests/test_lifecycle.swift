@@ -3,6 +3,7 @@
 import Foundation
 import Combine
 import Darwin
+import UniformTypeIdentifiers
 
 struct AudioChunk: Codable, Sendable, Identifiable {
     let id: String
@@ -40,9 +41,15 @@ final class TestGate {
 }
 
 enum AudioImport {
-    static func prepare(from url: URL, in folder: URL) throws -> (duration: Double, chunks: [AudioChunk]) {
+    static let allowedContentTypes: [UTType] = [.wav, .mpeg4Movie]
+    static let unsupportedMessage = "Choose a supported audio or video file."
+    static func isSupported(_ url: URL) -> Bool {
+        url.isFileURL && ["wav", "mp4", "mov"].contains(url.pathExtension.lowercased())
+    }
+
+    static func prepare(from url: URL, in folder: URL) async throws -> (duration: Double, chunks: [AudioChunk]) {
+        try Task.checkCancellation()
         let audio = try Data(contentsOf: url)
-        try audio.write(to: folder.appendingPathComponent("original.wav"))
         try audio.write(to: folder.appendingPathComponent("imported.wav"))
         let chunks = MeetingFiles.chunks(in: folder)
         try FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
@@ -63,6 +70,7 @@ final class AudioCapture: ObservableObject {
     var failStartAfterCreatingArchive = false
     var startCalls = 0
     var stopCalls = 0
+    var archiveStopTail = false
     var drained = false
     var directories: [URL] = []
     private var stopping = false
@@ -94,15 +102,29 @@ final class AudioCapture: ObservableObject {
         stopping = true
         await stopGate.wait()
         if let directory {
-            let chunks = MeetingFiles.chunks(in: directory)
-            try! FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
-            let file = chunks.appendingPathComponent("microphone-0.wav")
-            try! fixtureWave(marker: 7).write(to: file)
-            callback?(AudioChunk(id: "microphone-0", source: "microphone", start: 0, end: 1, path: file.path))
+            let tailIndex = archiveStopTail ? (try! Data(contentsOf: directory.appendingPathComponent("microphone.wav")).count - 44) / 32_000 : 0
+            try! emitChunk(source: "microphone", index: tailIndex, marker: 7, appendToArchive: archiveStopTail)
         }
         drained = true
         isRecording = false
         stopping = false
+    }
+
+    func emitChunk(source: String, index: Int, marker: UInt8, appendToArchive: Bool = true) throws {
+        guard let directory else { throw CheckFailure(description: "Capture has no recording directory") }
+        let chunks = MeetingFiles.chunks(in: directory)
+        try FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
+        let id = "\(source)-\(index)"
+        let file = chunks.appendingPathComponent("\(id).wav")
+        let wave = fixtureWave(marker: marker)
+        try wave.write(to: file)
+        if appendToArchive {
+            let archive = directory.appendingPathComponent("\(source).wav")
+            var samples = Data(try Data(contentsOf: archive).dropFirst(44))
+            samples.append(contentsOf: wave.dropFirst(44))
+            try fixtureWave(samples: samples).write(to: archive, options: .atomic)
+        }
+        callback?(AudioChunk(id: id, source: source, start: Double(index), end: Double(index + 1), path: file.path))
     }
 }
 
@@ -110,7 +132,7 @@ final class AudioCapture: ObservableObject {
 final class TranscriptionEngine: ObservableObject {
     @Published var pendingCount = 0
     var peakGB: Double = 0
-    var onResult: ((TranscriptionJob, String, String) -> Void)?
+    var onResult: ((TranscriptionJob, String, String, [TranscriptionPart]) -> Void)?
     var onError: ((String) -> Void)?
     var onJobStarted: ((TranscriptionJob) -> Void)?
     var onJobFailure: ((TranscriptionJob, String) -> Void)?
@@ -121,25 +143,39 @@ final class TranscriptionEngine: ObservableObject {
     var refinementsPaused = false
     var hasRunningProcess = false
     var interruptedRuns: [String] = []
-    func unload() {}
-    func start() { starts += 1 }
+    func unload() { hasRunningProcess = false }
+    func start() { starts += 1; hasRunningProcess = true }
+    func emitFatalError(_ message: String) {
+        hasRunningProcess = false
+        onFatalError?(message)
+        onError?(message)
+    }
     func enqueue(_ values: [TranscriptionJob]) {
         for job in values where !jobs.contains(where: { $0.identity == job.identity }) { jobs.append(job) }
         pendingCount = jobs.count
     }
-    func terminate() { terminations += 1 }
+    func terminate() { terminations += 1; hasRunningProcess = false }
     func setRefinementsPaused(_ value: Bool) { refinementsPaused = value }
     func cancelRefinement(meetingID: String, runID: String, interruptActive: Bool = false) {
         if interruptActive { interruptedRuns.append("\(meetingID)/\(runID)") }
         jobs.removeAll { $0.meetingID == meetingID && $0.refinementID == runID }; pendingCount = jobs.count
     }
+    func hasPendingWork(for meetingID: String) -> Bool {
+        jobs.contains { $0.meetingID == meetingID }
+    }
     func cancelMeeting(_ meetingID: String) {
         jobs.removeAll { $0.meetingID == meetingID }; pendingCount = jobs.count
     }
-    func complete(_ job: TranscriptionJob, text: String) {
+    func complete(_ job: TranscriptionJob, text: String, parts: [TranscriptionPart] = []) {
         jobs.removeAll { $0.identity == job.identity }
-        onJobStarted?(job); onResult?(job, text, ""); pendingCount = jobs.count
+        onJobStarted?(job); onResult?(job, text, "", parts); pendingCount = jobs.count
     }
+}
+
+struct TranscriptionPart {
+    var start: Double
+    var end: Double
+    var text: String
 }
 
 @MainActor
@@ -157,14 +193,18 @@ final class ModelManager: ObservableObject {
 }
 
 private func fixtureWave(marker: UInt8) -> Data {
+    fixtureWave(samples: Data(repeating: marker, count: 32_000))
+}
+
+private func fixtureWave(samples: Data) -> Data {
     var data = Data()
     func tag(_ string: String) { data.append(contentsOf: string.utf8) }
     func u16(_ value: UInt16) { var v = value.littleEndian; withUnsafeBytes(of: &v) { data.append(contentsOf: $0) } }
     func u32(_ value: UInt32) { var v = value.littleEndian; withUnsafeBytes(of: &v) { data.append(contentsOf: $0) } }
-    tag("RIFF"); u32(32_036); tag("WAVE"); tag("fmt "); u32(16)
+    tag("RIFF"); u32(UInt32(samples.count + 36)); tag("WAVE"); tag("fmt "); u32(16)
     u16(1); u16(1); u32(16_000); u32(32_000); u16(2); u16(16)
-    tag("data"); u32(32_000)
-    data.append(Data(repeating: marker, count: 32_000))
+    tag("data"); u32(UInt32(samples.count))
+    data.append(samples)
     return data
 }
 
@@ -211,9 +251,14 @@ struct LifecycleChecks {
             case "multiple-stops-during-start": try await multipleStopsDuringStart()
             case "template-inheritance": try await templateInheritance()
             case "import-refinement": try await importRefinement()
+            case "media-import-library": try await mediaImportLibrary()
+            case "timed-parts-playback": try await timedPartsAndPlayback()
             case "automatic-refinement": try await automaticRefinement()
             case "refinement-resume": try await refinementResume()
+            case "refinement-requires-model": try await refinementRequiresModel()
             case "recording-priority": try await recordingPriority()
+            case "memory-cap-keeps-recording": try await memoryCapKeepsRecording()
+            case "visible-transcript-cache": try visibleTranscriptCache()
             case "refinement-failure-retry": try await refinementFailureRetry()
             case "refinement-stop-resume": try await refinementStopResume()
             case "refinement-stop-waiting-planning": try await refinementStopWaitingPlanning()
@@ -228,6 +273,8 @@ struct LifecycleChecks {
             case "refinement-rerun-current-hints": try await refinementRerunCurrentHints()
             case "refinement-rerun-paused": try await refinementRerunPaused()
             case "refinement-rerun-save-failure": try await refinementRerunSaveFailure()
+            case "dirty-hints-guidance": try await dirtyHintsGuidance()
+            case "nested-library": try await nestedLibrary()
             default: throw CheckFailure(description: "Unknown lifecycle scenario")
             }
             print("PASS: \(CommandLine.arguments[1])")
@@ -235,6 +282,241 @@ struct LifecycleChecks {
             FileHandle.standardError.write(Data("FAIL: \(error)\n".utf8))
             exit(1)
         }
+    }
+
+    @MainActor
+    private static func dirtyHintsGuidance() async throws {
+        let store = MeetingStore()
+        store.updateAutoRefine(false)
+        store.updateLanguage("Cantonese")
+        try check(!store.needsRefinementForUpdatedHints(store.selected!), "An unrecorded draft showed a rerun hint")
+        store.preferences.templates.append(TermTemplate(name: "New template", vocabulary: "API", context: "Budget"))
+        await store.startRecording()
+        await store.stopRecording()
+        let original = store.engine.jobs.first!
+        try check(original.language == "Cantonese", "Forced Cantonese did not reach the live job")
+        store.engine.complete(original, text: "原稿")
+        let completed = store.selected!
+        try check(completed.status == "complete" && completed.refinement == nil, "Fixture needs an original-only meeting")
+        store.updateLanguage("Cantonese")
+        store.updateVocabulary("")
+        store.updateRecognitionContext("")
+        try check(!store.needsRefinementForUpdatedHints(store.selected!), "No-op hint edit marked original as stale")
+        store.applyTemplate(store.preferences.templates[0].id)
+        try check(store.needsRefinementForUpdatedHints(store.selected!), "Applying changed template hints did not prompt a first refinement")
+        store.updateLanguage("English,Cantonese")
+        store.requestRefinement()
+        try check(!store.hintsEditedAfterOriginal.contains(completed.id), "Requesting a run did not clear the original-only hint")
+        try await eventually("multilingual second pass jobs") { store.engine.jobs.filter(\.isRefinement).count == 2 }
+        let jobs = store.engine.jobs
+        try check(jobs.allSatisfy { $0.language == "English,Cantonese" && $0.vocabulary == "API" && $0.context == "Budget" },
+                  "Refinement did not capture multilingual selection and template hints")
+        store.updateRecognitionContext("Edited while running")
+        try check(!store.needsRefinementForUpdatedHints(store.selected!), "Active run showed rerun guidance")
+        store.stopRefinement()
+        try check(store.needsRefinementForUpdatedHints(store.selected!), "Paused run did not show that its snapshot differs")
+        store.updateRecognitionContext("Budget")
+        try check(!store.needsRefinementForUpdatedHints(store.selected!), "Restoring the saved hint snapshot kept the highlight")
+        store.requestRefinement()
+        try await eventually("resumed multilingual jobs") { store.engine.jobs.filter(\.isRefinement).count == 2 }
+        for job in store.engine.jobs { store.engine.complete(job, text: "二次稿") }
+        store.updateVocabulary("API, New term")
+        try check(store.needsRefinementForUpdatedHints(store.selected!), "Completed second pass did not show changed terms")
+        store.restartRefinement()
+        try check(!store.needsRefinementForUpdatedHints(store.selected!) && store.selected?.refinementHistory?.count == 1,
+                  "Rerun did not clear the highlight and preserve the earlier pass")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func nestedLibrary() async throws {
+        let fm = FileManager.default
+        let root = AppPaths.recordings
+        let trash = AppPaths.dataRoot.appendingPathComponent("TestTrash", isDirectory: true)
+        try fm.createDirectory(at: trash, withIntermediateDirectories: true)
+        let store = MeetingStore(trashMeetingFolder: { folder in
+            try fm.moveItem(at: folder, to: trash.appendingPathComponent(folder.lastPathComponent))
+        })
+        let flatID = store.selected!.id
+        try check(store.createFolder(name: "/:?") == nil, "Invalid name accepted")
+        try check(store.createFolder(name: "Projects") == "Projects", "Root folder creation failed")
+        try check(store.createFolder(name: "Projects") == nil, "Duplicate folder creation succeeded")
+        try check(store.createFolder(name: "Target") == "Target", "Move destination creation failed")
+        try check(store.createFolder(name: "Escape", parentPath: "../") == nil, "Folder creation escaped the library")
+
+        let levels = (1...14).map { "Level \($0)" }
+        let nesting = levels.joined(separator: "/")
+        var deep = "Projects"
+        for level in levels {
+            let newPath = store.createFolder(name: level, parentPath: deep)
+            deep += "/" + level
+            try check(newPath == deep, "Creating depth \(deep) failed")
+        }
+        try check(!store.moveFolder("Projects", toParent: "Projects"), "Self move accepted")
+        try check(!store.moveFolder("Projects", toParent: deep), "Cycle accepted")
+        try check(store.renameFolder(at: "Projects", to: "Target") == nil, "Folder rename overwrote a sibling")
+
+        store.newMeeting(inFolder: deep)
+        let id = store.selected!.id
+        try check(id != flatID && store.selected?.folderPath == deep, "Existing flat draft prevented creating a nested draft")
+        store.newMeeting(inFolder: deep)
+        try check(store.selected?.id == id, "New Meeting did not reuse the draft in the requested folder")
+        await store.startRecording()
+        try check(!store.moveMeeting(id, toFolder: "Target") && !store.canModifyFolder("Projects"), "Recording paths could be moved")
+        await store.stopRecording()
+        try check(!store.canMoveMeeting(id) && !store.canModifyFolder("Projects"), "Pending original transcription paths could be moved")
+        store.engine.complete(store.engine.jobs.first!, text: "Original")
+        try await eventually("nested planning and pending refinement") { store.engine.jobs.filter(\.isRefinement).count == 2 }
+        try check(!store.canModifyFolder("Projects") && store.canModifyFolder("Target"), "Subtree busy check was incorrect")
+        store.deleteFolder("Projects")
+        try check(store.meetings.contains { $0.id == id }, "Folder trash moved files used by a queued engine job")
+        for job in store.engine.jobs { store.engine.complete(job, text: "First pass") }
+        store.updateLanguage("Cantonese")
+        store.restartRefinement()
+        try await eventually("nested rerun") { store.engine.jobs.filter(\.isRefinement).count == 2 }
+        for job in store.engine.jobs { store.engine.complete(job, text: "Second pass") }
+        let recorded = store.selected!
+        let originalAudio = try Data(contentsOf: recorded.folder.appendingPathComponent("microphone.wav"))
+        let originalText = try Data(contentsOf: MeetingFiles.transcript(in: recorded.folder, format: "txt"))
+
+        try check(store.renameFolder(at: "Projects", to: "Archive") == "Archive", "Could not rename populated folder")
+        try check(store.selected?.folderPath == "Archive/" + nesting, "Rename did not update nested meeting")
+        try check(store.moveFolder("Archive", toParent: "Target"), "Could not move populated folder")
+        let movedParent = "Target/Archive/" + nesting
+        try check(store.selected?.folderPath == movedParent && store.folders.contains(movedParent), "Folder move did not update deep paths")
+        try check(store.moveMeeting(id, toFolder: nil) && store.selected?.folderPath == nil, "Nested meeting could not move to root")
+
+        let occupied = root.appendingPathComponent(movedParent).appendingPathComponent(recorded.folder.lastPathComponent)
+        try fm.createDirectory(at: occupied, withIntermediateDirectories: false)
+        let sentinel = Data("existing directory".utf8)
+        try sentinel.write(to: occupied.appendingPathComponent("marker"))
+        try check(store.moveMeeting(id, toFolder: movedParent), "Meeting move collision did not fall back to full ID")
+        let moved = store.selected!
+        try check(moved.folder.lastPathComponent == MeetingFiles.directoryName(for: moved, fullID: true), "Collision did not use the full ID")
+        let retained = try Data(contentsOf: occupied.appendingPathComponent("marker"))
+        try check(retained == sentinel, "Move overwrote the existing folder")
+        let saved = try manifest(moved)
+        try check(saved.folderPath == movedParent && saved.chunks.allSatisfy { $0.path.hasPrefix(moved.folder.path + "/") },
+                  "Manifest did not rebase live chunks")
+        let runs = [saved.refinement!] + (saved.refinementHistory ?? [])
+        try check(runs.count == 2 && runs.allSatisfy { !$0.chunks.isEmpty && $0.chunks.allSatisfy { $0.path.hasPrefix(moved.folder.path + "/") } },
+                  "Move did not rebase both current and historical refinement paths")
+
+        // Simulate an external Finder move with stale metadata and an empty folder.
+        try fm.moveItem(at: root.appendingPathComponent("Target/Archive"), to: root.appendingPathComponent("External"))
+        let outside = AppPaths.dataRoot.appendingPathComponent("Outside")
+        try fm.createDirectory(at: outside, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: root.appendingPathComponent("External/Link"), withDestinationURL: outside)
+        try fm.createDirectory(at: root.appendingPathComponent("External/.Hidden"), withIntermediateDirectories: true)
+        store.reloadLibrary()
+        let reloaded = store.selected!
+        let reloadedParent = "External/" + nesting
+        try check(reloaded.id == id && reloaded.folderPath == reloadedParent, "Reload trusted stale manifest paths")
+        try check(store.folders.contains("Target") && store.meetings.contains { $0.id == flatID && $0.folderPath == nil }, "Reload lost an empty folder or a legacy flat draft")
+        try check(!store.folders.contains("External/Link") && !store.folders.contains("External/.Hidden") &&
+                  !store.folders.contains { $0.hasSuffix("/Transcripts") }, "Reload followed a symlink, hidden folder or meeting subdirectory")
+        let reloadedAudio = try Data(contentsOf: reloaded.folder.appendingPathComponent("microphone.wav"))
+        let reloadedTranscript = try Data(contentsOf: MeetingFiles.transcript(in: reloaded.folder, format: "txt"))
+        try check(reloadedAudio == originalAudio && reloadedTranscript == originalText, "Moves or reload changed the audio or original text")
+        try check(reloaded.recordingStartedAt != nil, "Recording start time was not preserved in the nested manifest")
+        try check(!fm.fileExists(atPath: moved.folder.path), "Reload recreated the stale directory")
+
+        store.deleteFolder("External")
+        try check(store.selected?.id == flatID && !store.folders.contains(reloadedParent), "Folder trash did not update rows and selection")
+        let trashedAudio = trash.appendingPathComponent(reloadedParent).appendingPathComponent(reloaded.folder.lastPathComponent)
+            .appendingPathComponent("microphone.wav")
+        let recoveredFromTrash = try Data(contentsOf: trashedAudio)
+        try check(recoveredFromTrash == originalAudio, "Trash did not retain nested audio")
+        try fm.moveItem(at: trash.appendingPathComponent("External"), to: root.appendingPathComponent("Restored"))
+        store.reloadLibrary()
+        let restored = store.meetings.first { $0.id == id }!
+        try check(restored.folderPath == "Restored/" + nesting && restored.refinementHistory?.count == 1, "Restored folder lost its history")
+        store.deleteMeeting(id)
+        try check(!store.meetings.contains { $0.id == id } && !fm.fileExists(atPath: restored.folder.path), "Nested meeting deletion failed")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func mediaImportLibrary() async throws {
+        let store = MeetingStore()
+        let parent = store.createFolder(name: "Projects")!
+        let nested = store.createFolder(name: "2026", parentPath: parent)!
+        let first = AppPaths.dataRoot.appendingPathComponent("Name.wav")
+        let second = AppPaths.dataRoot.appendingPathComponent("Name.mp4")
+        let third = AppPaths.dataRoot.appendingPathComponent("Name.mov")
+        for url in [first, second, third] { try fixtureWave(marker: 2).write(to: url) }
+        let unsupported = AppPaths.dataRoot.appendingPathComponent("Name.txt")
+        try check(!store.importMediaFiles([unsupported]), "An unsupported drop was accepted")
+        try check(store.errorMessage == AudioImport.unsupportedMessage, "The unsupported drop had no explanation")
+
+        await store.importAudio(from: first)
+        try check(store.selected?.title == "Name" && store.selected?.folderPath == nil, "Root import lost its title or destination")
+        try check(store.uniqueTitle("  name  ", inFolder: nil) == "name (2)", "Title comparison must trim whitespace and ignore case")
+        try check(store.uniqueTitle("  ", inFolder: nil) == tr("导入媒体", "Imported media"), "Empty basenames need a fallback")
+
+        try check(store.importMediaFiles([first, unsupported, second], intoFolder: nested), "The supported batch was rejected")
+        try check(store.importMediaFiles([third], intoFolder: nested), "The second drop was lost while the queue was active")
+        try await eventually("all queued media imports") { !store.importingAudio }
+        let imported = store.meetings.filter { $0.folderPath == nested && $0.isImported }
+        try check(Set(imported.map(\.title)) == ["Name", "Name (2)", "Name (3)"], "Folder imports did not disambiguate in order")
+        for (title, url) in zip(["Name", "Name (2)", "Name (3)"], [first, second, third]) {
+            let meeting = imported.first { $0.title == title }!
+            let manifest = try manifest(meeting)
+            let entries = try FileManager.default.contentsOfDirectory(atPath: meeting.folder.path)
+            try check(manifest.folderPath == nested && manifest.importedAudioFilename == url.lastPathComponent,
+                      "Import destination or source filename was lost")
+            try check(entries.contains("imported.wav") && !entries.contains(where: { $0.hasPrefix("original.") }),
+                      "The meeting stored an original media file")
+        }
+        store.reloadLibrary()
+        try check(store.meetings.filter { $0.folderPath == nested && $0.isImported }.count == 3, "Nested imports did not survive reload")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func timedPartsAndPlayback() async throws {
+        let store = MeetingStore()
+        let file = AppPaths.dataRoot.appendingPathComponent("Silent.wav")
+        let wave = fixtureWave(marker: 0)
+        try wave.write(to: file)
+        await store.importAudio(from: file)
+        let original = store.engine.jobs[0]
+        let liveParts = [TranscriptionPart(start: -1, end: 0.1, text: "First."),
+                         TranscriptionPart(start: 0.2, end: 0.3, text: "  "),
+                         TranscriptionPart(start: 0.5, end: 2, text: "Second.")]
+        store.engine.complete(original, text: "First. Second.", parts: liveParts)
+        try await eventually("imported second pass") { !store.engine.jobs.isEmpty }
+        let refined = store.engine.jobs[0]
+        store.engine.complete(refined, text: "Refined.", parts: [TranscriptionPart(start: 0.1, end: 0.2, text: "Refined.")])
+        let meeting = store.selected!
+        try check(meeting.segments.map(\.id) == ["\(original.chunk.id)#0", "\(original.chunk.id)#2"], "Split IDs changed")
+        try check(meeting.segments.map(\.start) == [0, 0.5] && meeting.segments.map(\.end) == [0.1, 1], "Live offsets were not clamped")
+        try check(meeting.refinement?.segments.first?.id == refined.chunk.id && meeting.refinement?.segments.first?.start == 0.1,
+                  "Single refinement part did not keep its chunk ID and timestamp")
+        try check(meeting.completedIDs == [original.chunk.id] && meeting.refinement?.completedIDs == [refined.chunk.id], "Chunk checkpoints changed")
+        let originalResult = MeetingFiles.results(in: meeting.folder).appendingPathComponent("\(original.chunk.id).result.json")
+        let refinedResult = MeetingFiles.refinement(in: meeting.folder, runID: refined.refinementID!).appendingPathComponent("\(refined.chunk.id).result.json")
+        for (url, count) in [(originalResult, 3), (refinedResult, 1)] {
+            let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+            try check((raw?["parts"] as? [[String: Any]])?.count == count, "Raw timed parts were not saved")
+        }
+        store.engine.complete(original, text: "Duplicate.", parts: liveParts)
+        try check(store.selected?.segments.count == 2, "Repeated completion duplicated timed parts")
+        let segment = meeting.refinement!.segments[0]
+        let before = try StorageMigration.hashes(in: meeting.folder)
+        store.togglePlayback(for: segment)
+        try check(store.playing && store.playingSegmentID == segment.id, "Segment playback failed to start")
+        store.togglePlayback(for: segment)
+        try check(!store.playing && store.playingSegmentID == nil, "Second click did not stop the segment")
+        store.togglePlayback(for: segment)
+        try await Task.sleep(nanoseconds: 750_000_000)
+        try check(!store.playing && store.playingSegmentID == nil, "Playback continued beyond the segment")
+        store.play()
+        try check(store.playing && store.playingSegmentID == nil, "Full playback inherited the segment state")
+        store.stopPlayback()
+        let after = try StorageMigration.hashes(in: meeting.folder)
+        try check(before == after, "Playback wrote or modified meeting files")
+        await store.shutdown()
     }
 
     @MainActor
@@ -248,9 +530,10 @@ struct LifecycleChecks {
         precondition(meeting.isImported && meeting.importedAudioFilename == "Sample.wav")
         precondition(meeting.status == "processing" && store.capture.startCalls == 0)
         precondition(meeting.refinement?.state == "waiting")
-        let copy = try Data(contentsOf: meeting.folder.appendingPathComponent("original.wav"))
+        let copy = try Data(contentsOf: meeting.folder.appendingPathComponent("imported.wav"))
         let retained = try Data(contentsOf: file)
         precondition(copy == original && retained == original)
+        precondition(!FileManager.default.fileExists(atPath: meeting.folder.appendingPathComponent("original.wav").path))
         let imported = store.engine.jobs.first!
         precondition(imported.chunk.source == "imported" && !imported.isRefinement)
         precondition(FileManager.default.fileExists(atPath: imported.chunk.path))
@@ -294,7 +577,7 @@ struct LifecycleChecks {
         try check(store.engine.jobs.allSatisfy { $0.refinementID == newID && $0.vocabulary == "Updated terms, arxiv" && $0.context == "Updated context" && $0.language == "Chinese" }, "Rerun did not capture current settings and pending terminology")
         store.restartRefinement(); store.requestRefinement()
         try check(store.selected?.refinement?.id == newID && store.selected?.refinementHistory?.count == 1, "Repeated clicks duplicated an active pass")
-        store.engine.onResult?(previousJobs[0], "stale words", "")
+        store.engine.onResult?(previousJobs[0], "stale words", "", [])
         store.engine.onJobFailure?(previousJobs[0], "stale failure")
         try check(store.selected?.refinement?.isActive == true && store.selected?.refinement?.segments.isEmpty == true, "Old callbacks contaminated the replacement run")
         for job in store.engine.jobs { store.engine.complete(job, text: "Current \(job.chunk.source)") }
@@ -537,8 +820,8 @@ struct LifecycleChecks {
         }
         // Simulate callbacks already queued on the main actor, bypassing the
         // engine's additional cancellation filter. None may recreate a folder.
-        store.engine.onResult?(live, "late original", "")
-        store.engine.onResult?(late, "late refinement", "")
+        store.engine.onResult?(live, "late original", "", [])
+        store.engine.onResult?(late, "late refinement", "", [])
         store.engine.onJobStarted?(late)
         store.engine.onJobFailure?(late, "late error")
         try await settle()
@@ -688,6 +971,67 @@ struct LifecycleChecks {
     }
 
     @MainActor
+    private static func memoryCapKeepsRecording() async throws {
+        try check(AppSettings.shared.update { $0.autoRefine = false }, "Could not disable second pass in the fixture")
+        let store = MeetingStore()
+        store.capture.archiveStopTail = true
+        await store.startRecording()
+        try check(store.recording && store.engine.hasRunningProcess, "Recording and transcription did not start")
+        let starts = store.engine.starts
+        let meeting = store.selected!
+        for source in meeting.audioSources {
+            try store.capture.emitChunk(source: source, index: 0, marker: 1, appendToArchive: false)
+        }
+
+        let message = "为了防止电脑变卡，转写已在内存达到设定的 75% 上限时自动暂停，当前录音会继续完整保存。稍后释放内存或调高上限后点击重试即可补齐文字。"
+        store.engine.emitFatalError(message)
+        try await settle()
+        try check(store.errorMessage == message, "The memory limit pause was not reported")
+        try check(store.recordingID == meeting.id && store.capture.isRecording && store.capture.stopCalls == 0,
+                  "The memory cap interrupted capture")
+        for source in meeting.audioSources {
+            try store.capture.emitChunk(source: source, index: 1, marker: source == "microphone" ? 4 : 5)
+        }
+        try await settle()
+        let live = try manifest(store.selected!)
+        try check(live.status == "recording" && live.chunks.count == 4 && live.outstanding.count == 4,
+                  "Chunks were not saved and left pending after the memory cap")
+        try check(store.engine.starts == starts && !store.engine.hasRunningProcess, "A new chunk restarted transcription")
+
+        await store.stopRecording()
+        let saved = try manifest(store.selected!)
+        try check(saved.chunks.count == 5 && !store.recording && store.capture.drained && saved.duration == 3,
+                  "Stopping did not preserve the full recording and final tail")
+        for (source, markers) in [("microphone", [UInt8(1), 4, 7]), ("system", [UInt8(1), 5])] {
+            let expected = fixtureWave(samples: Data(markers.flatMap { Array(repeating: $0, count: 32_000) }))
+            let archive = try Data(contentsOf: saved.folder.appendingPathComponent("\(source).wav"))
+            try check(archive == expected, "\(source) archive lost audio around the memory pause")
+        }
+        try check(saved.chunks.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "A saved chunk is missing")
+        try check(store.engine.starts == starts, "Stopping restarted transcription")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func visibleTranscriptCache() throws {
+        let store = MeetingStore()
+        let original = TranscriptSegment(id: "one", source: "microphone", start: 0, end: 1, text: "um, hello.", language: "English")
+        let later = TranscriptSegment(id: "two", source: "system", start: 2, end: 3, text: "Good morning.", language: "English")
+        store.meetings[0].segments = [later, original]
+        try check(store.visibleTranscriptRows(reduceFillers: true).map(\.text) == ["hello.", later.text], "Cached rows did not sort and reduce")
+        store.showSettings = true
+        try check(store.visibleTranscriptRows(reduceFillers: true).map(\.text) == ["hello.", later.text], "Opening settings changed the transcript")
+        store.meetings[0].segments[0].text = "Updated middle row."
+        try check(store.visibleTranscriptRows(reduceFillers: true).last?.text == "Updated middle row.", "A same-count edit left stale cached rows")
+        try check(store.visibleTranscriptRows(reduceFillers: false).first?.text == original.text, "The cache ignored the filler setting")
+        var refined = RefinementRun()
+        refined.segments = [later]
+        store.meetings[0].refinement = refined
+        store.transcriptVersion = "refined"
+        try check(store.visibleTranscriptRows(reduceFillers: false).map(\.text) == [later.text], "The cache ignored the transcript version")
+    }
+
+    @MainActor
     private static func refinementFailureRetry() async throws {
         let store = MeetingStore()
         await store.startRecording(); await store.stopRecording()
@@ -724,7 +1068,7 @@ struct LifecycleChecks {
         try check(store.engine.jobs.map(\.identity) == [otherJob.identity], "Stop cancelled unrelated work")
         try check(store.engine.interruptedRuns.count == 1, "Stop did not request active inference interruption")
         store.engine.onJobStarted?(stoppedJob)
-        store.engine.onResult?(stoppedJob, "迟到的结果", "")
+        store.engine.onResult?(stoppedJob, "迟到的结果", "", [])
         store.engine.onJobFailure?(stoppedJob, "迟到的错误")
         try check(store.selected?.refinement?.state == "paused" && store.selected?.refinement?.segments.count == 1 && store.errorMessage == nil, "Late callbacks revived or failed a stopped run")
         await store.shutdown()
@@ -762,6 +1106,39 @@ struct LifecycleChecks {
         store.stopRefinement()
         try await settle()
         try check(store.selected?.refinement?.state == "paused" && store.engine.jobs.isEmpty, "Repeated stop failed")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func refinementRequiresModel() async throws {
+        let store = MeetingStore()
+        store.modelManager.available = false
+        var meeting = store.selected!
+        meeting.status = "complete"
+        meeting.duration = 1
+        store.meetings = [meeting]
+
+        store.showSetup = false
+        store.requestRefinement()
+        try await settle()
+        try check(store.showSetup, "Second pass without a model should open the setup guide")
+        try check(store.selected?.refinement == nil && store.errorMessage == nil, "Second pass created a run or reported an error")
+        try check(store.engine.jobs.isEmpty && store.engine.starts == 0, "Second pass without a model started the engine")
+
+        var completed = RefinementRun()
+        completed.state = "complete"
+        completed.finished = Date()
+        meeting.refinement = completed
+        store.meetings = [meeting]
+        store.showSetup = false
+        store.restartRefinement()
+        try await settle()
+        try check(store.showSetup, "Rerunning a second pass without a model should open the setup guide")
+        let after = store.selected?.refinement
+        try check(after?.id == completed.id && after?.state == "complete" && after?.finished == completed.finished,
+                  "Rerun replaced the completed second pass")
+        try check(store.selected?.refinementHistory == nil && store.errorMessage == nil, "Rerun archived the completed pass or reported an error")
+        try check(store.engine.jobs.isEmpty && store.engine.starts == 0, "Rerun without a model started the engine")
         await store.shutdown()
     }
 

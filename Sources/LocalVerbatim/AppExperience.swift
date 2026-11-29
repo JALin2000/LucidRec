@@ -19,6 +19,7 @@ final class AppExperience: ObservableObject {
 
     func attach(_ store: MeetingStore) {
         guard self.store == nil else { return }
+        applyAppearance()
         self.store = store; icon = AppBrand.icon
         NSApp.applicationIconImage = AppBrand.icon
         _ = HotkeyManager.shared.configure(AppSettings.shared.options)
@@ -52,23 +53,73 @@ final class AppExperience: ObservableObject {
         AppSettings.shared.$options.dropFirst().sink { [weak self] _ in
             Task { @MainActor in self?.updateBadge() }
         }.store(in: &subscriptions)
+        AppSettings.shared.$options.map(\.appearance).removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.applyAppearance(for: value)
+        }.store(in: &subscriptions)
+        AppSettings.shared.$options.map(\.interfaceLanguage).removeDuplicates().dropFirst().sink { [weak self] value in
+            self?.mainWindow?.title = AppIdentity.displayName(for: value)
+        }.store(in: &subscriptions)
+        let notifications = NotificationCenter.default
+        notifications.publisher(for: NSWindow.didBecomeKeyNotification)
+            .merge(with: notifications.publisher(for: NSWindow.didBecomeMainNotification))
+            .sink { [weak self] notification in
+                guard let window = notification.object as? NSWindow else { return }
+                self?.applyAppearance(AppExperience.nsAppearance(for: AppSettings.shared.options.appearance), to: window)
+            }.store(in: &subscriptions)
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.checkIdle() }
         }
         refreshSystemPreferences()
     }
     func registerMainWindow(_ window: NSWindow) {
-        window.tabbingMode = .disallowed
-        window.isRestorable = false
-        if let existing = mainWindow, existing !== window {
+        if let existing = mainWindow {
+            if existing === window { return }
             // Discard a legacy restored duplicate without invoking the normal
             // close-to-background delegate. Both views share the same store.
             window.delegate = nil
             window.close()
             return
         }
+        window.tabbingMode = .disallowed
+        window.isRestorable = false
         mainWindow = window
         window.identifier = NSUserInterfaceItemIdentifier("LocalVerbatim.main")
+        window.title = AppIdentity.displayName
+        applyAppearance()
+    }
+
+    static func nsAppearance(for key: String) -> NSAppearance? {
+        switch key {
+        case "dark": return NSAppearance(named: .darkAqua)
+        case "light": return NSAppearance(named: .aqua)
+        default: return nil
+        }
+    }
+
+    static func isStatusBarWindow(_ window: NSWindow) -> Bool {
+        window.level == .statusBar || String(describing: type(of: window)).contains("StatusBar")
+    }
+
+    func applyAppearance(for appearanceKey: String? = nil) {
+        let appearance = Self.nsAppearance(for: appearanceKey ?? AppSettings.shared.options.appearance)
+        if NSApp.appearance != nil { NSApp.appearance = nil }
+        if let mainWindow { applyAppearance(appearance, to: mainWindow) }
+        for window in NSApp.windows where window !== mainWindow && !Self.isStatusBarWindow(window) {
+            applyAppearance(appearance, to: window)
+        }
+    }
+
+    private func applyAppearance(_ appearance: NSAppearance?, to window: NSWindow) {
+        guard !Self.isStatusBarWindow(window), window.appearance?.name != appearance?.name else { return }
+        window.appearance = appearance
+        if let contentView = window.contentView { invalidateAppearance(in: contentView) }
+        window.displayIfNeeded()
+    }
+
+    private func invalidateAppearance(in view: NSView) {
+        view.needsLayout = true
+        view.needsDisplay = true
+        for subview in view.subviews { invalidateAppearance(in: subview) }
     }
     func showMain() {
         NSApp.setActivationPolicy(.regular)
@@ -76,7 +127,7 @@ final class AppExperience: ObservableObject {
         if mainWindow?.isMiniaturized == true { mainWindow?.deminiaturize(nil) }
         mainWindow?.makeKeyAndOrderFront(nil)
     }
-    func openSettings() { showMain(); store?.showSetup = false; store?.showSettings = true }
+    func openSettings() { showMain(); store?.openSettings() }
     func updateBadge() {
         let badge = store?.recording == true && AppSettings.shared.options.recordingBadge
         guard badge != lastBadge, let icon else { return }
@@ -98,10 +149,14 @@ final class AppExperience: ObservableObject {
         if Date().timeIntervalSince(idleSince!) >= Double(minutes * 60) { store.engine.unload(); idleSince = nil }
     }
     func refreshSystemPreferences() {
-        launchAtLogin = SMAppService.mainApp.status == .enabled
+        let enabled = SMAppService.mainApp.status == .enabled
+        if launchAtLogin != enabled { launchAtLogin = enabled }
         guard Bundle.main.bundleIdentifier != nil else { return }
         UNUserNotificationCenter.current().getNotificationSettings { settings in
-            Task { @MainActor in self.notificationsAllowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional }
+            let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+            Task { @MainActor in
+                if self.notificationsAllowed != allowed { self.notificationsAllowed = allowed }
+            }
         }
     }
     func requestNotifications() {

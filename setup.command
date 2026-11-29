@@ -15,7 +15,7 @@ if [ "$(sw_vers -productVersion | cut -d. -f1)" -lt 15 ]; then
 fi
 command -v uv >/dev/null || { echo 'Install uv first; see docs/DEVELOPMENT.md.' >&2; exit 2; }
 xcrun --find swiftc >/dev/null || { echo 'Install Xcode Command Line Tools first.' >&2; exit 2; }
-echo 'LocalVerbatim: preparing the isolated Python 3.13 development runtime.'
+echo 'LucidRec: preparing the isolated Python 3.13 development runtime.'
 if [ ! -x runtime/bin/python ]; then
   test ! -e runtime || { echo 'Existing runtime is incomplete; move it aside before setup.' >&2; exit 2; }
   uv venv --python 3.13.15 runtime
@@ -26,5 +26,5 @@ if [ "${1:-}" = --download-model ]; then
   runtime/bin/python scripts/download_model.py
 fi
 bash scripts/build.sh
-echo 'Ready. Open LocalVerbatim.app in this folder. The setup guide can download the model.'
+echo 'Ready. Open LucidRec.app in this folder. The setup guide can download the model.'
 echo 'For a standalone Applications build, follow docs/DEVELOPMENT.md.'

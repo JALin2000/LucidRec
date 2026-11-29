@@ -1,6 +1,6 @@
 import Foundation
 
-/// Plans bounded 30-second reads of finalized archives. Audio is never copied
+/// Plans bounded 60-second reads of finalized archives. Audio is never copied
 /// into a second recording or loaded into memory for the whole meeting.
 enum RefinementPlanner {
     static func plan(folder: URL, sources: [String] = ["microphone", "system"]) throws -> [AudioChunk] {
@@ -24,7 +24,7 @@ enum RefinementPlanner {
             var first: Int64 = 0
             while first < total {
                 try Task.checkCancellation()
-                let count = Int(min(480_000, total - first))
+                let count = Int(min(960_000, total - first))
                 try handle.seek(toOffset: 44 + UInt64(first) * 2)
                 var audio = Data()
                 while audio.count < count * 2 {
@@ -47,7 +47,8 @@ enum RefinementPlanner {
         var chosen = (frames, min(16_000, max(0, frames - 1)))
         var gap: Int?
         func consider(_ end: Int) {
-            if let start = gap, end - start >= 9_600, end >= 352_000 {
+            // The latest qualifying pause favors 45–60s, then 35–45s.
+            if let start = gap, end - start >= 9_600, end >= 560_000 {
                 chosen = (end, min(16_000, end - start))
             }
         }

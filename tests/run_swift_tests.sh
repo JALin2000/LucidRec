@@ -11,7 +11,7 @@ test_module_cache="${LOCALVERBATIM_TEST_MODULE_CACHE:-$test_build/module-cache}"
 cat "$source_directory/AudioCapture.swift" "$test_directory/test_audio.swift" > "$test_build/audio_all.swift"
 swiftc -swift-version 5 -target arm64-apple-macos15.0 -parse-as-library \
   -module-cache-path "$test_module_cache" "$test_build/audio_all.swift" "$source_directory/Models.swift" "$source_directory/MeetingFiles.swift" "$source_directory/FillerReducer.swift" "$source_directory/AppSettings.swift" "$source_directory/AsyncTimeout.swift" -o "$test_build/audio_tests"
-"$test_build/audio_tests"
+LOCALVERBATIM_ROOT="$test_build/data" "$test_build/audio_tests"
 
 swiftc -swift-version 5 -target arm64-apple-macos15.0 -parse-as-library \
   -module-cache-path "$test_module_cache" \
@@ -28,5 +28,5 @@ swiftc -swift-version 5 -target arm64-apple-macos15.0 -parse-as-library \
 swiftc -swift-version 5 -target arm64-apple-macos15.0 -parse-as-library \
   -module-cache-path "$test_module_cache" \
   "$source_directory/AudioCapture.swift" "$source_directory/Models.swift" "$source_directory/MeetingFiles.swift" "$source_directory/FillerReducer.swift" "$source_directory/AppSettings.swift" "$source_directory/AsyncTimeout.swift" "$source_directory/RefinementPlanner.swift" \
-  "$test_directory/test_refinement.swift" -o "$test_build/refinement_tests"
+  "$test_directory/test_refinement_plan.swift" -o "$test_build/refinement_tests"
 "$test_build/refinement_tests"

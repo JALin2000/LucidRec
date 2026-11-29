@@ -23,7 +23,7 @@ cd LocalVerbatim
 
 ```sh
 bash setup.command
-open LocalVerbatim.app
+open LucidRec.app
 ```
 
 初始化脚本检查架构和构建工具，在 `runtime/` 建立 arm64 Python 3.13.15 环境，安装固定版本依赖，编译并临时签名。默认不下载模型；可在应用首次使用向导中下载或导入。
@@ -69,10 +69,10 @@ bash tests/run_disfluency_tests.sh
 release_work="$(mktemp -d /tmp/localverbatim-release.XXXXXX)"
 bash scripts/prepare_runtime.sh "$release_work/runtime-build"
 LOCALVERBATIM_BUILD_CACHE="$release_work/swift-cache" bash scripts/package_app.sh \
-  "$release_work/runtime-build/runtime" "$release_work/LocalVerbatim.app" --download-model
-bash scripts/package_dmg.sh "$release_work/LocalVerbatim.app" \
-  "$release_work/LocalVerbatim-0.5.0-preview-mac-arm64.dmg" --preview
-shasum -a 256 "$release_work/LocalVerbatim-0.5.0-preview-mac-arm64.dmg"
+  "$release_work/runtime-build/runtime" "$release_work/LucidRec.app" --download-model
+bash scripts/package_dmg.sh "$release_work/LucidRec.app" \
+  "$release_work/LucidRec.dmg" --preview
+shasum -a 256 "$release_work/LucidRec.dmg"
 ```
 
 `--download-model` 生成不带权重、首次使用时下载或导入模型的应用。运行时、识别引擎、原创图标、项目许可证和已整理的第三方许可会复制进应用；许可文件位于 `Contents/Resources/Legal/`，DMG 也包含中英文安装说明。

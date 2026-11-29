@@ -1,4 +1,4 @@
-LocalVerbatim app icon — original geometric artwork
+LucidRec app icon — original geometric artwork
 
 Copyright 2026 LocalVerbatim contributors
 SPDX-License-Identifier: Apache-2.0

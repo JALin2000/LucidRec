@@ -5,6 +5,7 @@ import AudioToolbox
 import ScreenCaptureKit
 import CoreMedia
 import CoreGraphics
+import UniformTypeIdentifiers
 
 /// A short, on-disk ASR input. Times refer to the shared recording timeline.
 struct AudioChunk: Codable, Sendable, Identifiable {
@@ -127,7 +128,7 @@ final class AudioCapture: ObservableObject {
             try Task.checkCancellation()
             guard self.sessionID == attempt else { throw CancellationError() }
             guard microphoneAllowed else {
-                throw CaptureError.message("请在系统设置 → 隐私与安全性 → 麦克风中允许本地逐字稿（LocalVerbatim），然后重新开始录音。")
+                throw CaptureError.message("请在系统设置 → 隐私与安全性 → 麦克风中允许澄录（LucidRec），然后重新开始录音。")
             }
             let selectedDevice = microphoneID.isEmpty ? AVCaptureDevice.default(for: .audio) : AVCaptureDevice(uniqueID: microphoneID)
             guard let microphone = selectedDevice, microphone.isConnected else {
@@ -385,7 +386,7 @@ private final class CaptureTrack {
     private var inputFormat: AVAudioFormat?
     private var rolling: [Float] = []
     private var rollingStart: Int64 = 0
-    private var writtenFrames: Int64 = 0
+    private(set) var writtenFrames: Int64 = 0
     private var lastEmittedEnd: Int64 = 0
     var lastMeterUpdate: Double = 0
     var lastReceivedTime: Double = 0
@@ -398,20 +399,11 @@ private final class CaptureTrack {
         rolling.reserveCapacity(Self.windowFrames + 8_192)
     }
 
-    func convert(_ sampleBuffer: CMSampleBuffer) throws -> [Float] {
+    func convert(_ sampleBuffer: CMSampleBuffer, averagingChannels: Bool = false) throws -> [Float] {
         guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
               let format = AVAudioFormat(cmAudioFormatDescription: description) as AVAudioFormat? else {
             throw CaptureError.message("音频设备没有提供有效的 PCM 格式。")
         }
-        var pending: [Float] = []
-        if inputFormat != format {
-            pending = try drainConverter()
-            inputFormat = format
-            converter = AVAudioConverter(from: format, to: targetFormat)
-            converter?.primeMethod = .none
-        }
-        guard let converter else { throw CaptureError.message("无法将麦克风格式转换为 16 kHz 音频。") }
-
         var requiredSize = 0
         var retainedBlock: CMBlockBuffer?
         let sizingStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
@@ -433,6 +425,44 @@ private final class CaptureTrack {
             throw CaptureError.message("读取音频采样失败（\(readStatus)）。")
         }
         input.frameLength = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        // Keep the retained block alive while reading the no-copy PCM buffer.
+        defer { withExtendedLifetime(retainedBlock) {} }
+        guard averagingChannels, format.channelCount > 1 else { return try convert(input) }
+
+        // Decode all channels before mixing, so right-only or other isolated
+        // channel content survives even if a mono reader would select channel 0.
+        guard let channels = input.floatChannelData,
+              let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
+                                             channels: 1, interleaved: false),
+              let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: input.frameLength),
+              let output = mono.floatChannelData?[0] else {
+            throw CaptureError.message(tr("无法混合音频声道。", "Could not mix the audio channels."))
+        }
+        mono.frameLength = input.frameLength
+        let channelCount = Int(format.channelCount)
+        let divisor = Float(channelCount)
+        let stride = input.stride
+        for frame in 0..<Int(input.frameLength) {
+            var sum: Float = 0
+            let offset = frame * stride
+            for channel in 0..<channelCount { sum += channels[channel][offset] }
+            output[frame] = sum / divisor
+        }
+        return try convert(mono)
+    }
+
+    private func convert(_ input: AVAudioPCMBuffer) throws -> [Float] {
+        let format = input.format
+        var pending: [Float] = []
+        if inputFormat != format {
+            pending = try drainConverter()
+            inputFormat = format
+            converter = AVAudioConverter(from: format, to: targetFormat)
+            converter?.downmix = true
+            converter?.primeMethod = .none
+        }
+        guard let converter else { throw CaptureError.message("无法将麦克风格式转换为 16 kHz 音频。") }
+
         let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * Self.rate / format.sampleRate)) + 256
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
             throw CaptureError.message("无法分配音频转换缓冲区。")
@@ -449,8 +479,6 @@ private final class CaptureTrack {
         guard status != .error, let channel = output.floatChannelData?[0] else {
             throw CaptureError.message("音频采样转换失败。")
         }
-        // The retained CMBlockBuffer stays alive until conversion is complete.
-        withExtendedLifetime(retainedBlock) {}
         return pending + Array(UnsafeBufferPointer(start: channel, count: Int(output.frameLength)))
     }
 
@@ -592,79 +620,74 @@ private final class PCM16WaveWriter {
 /// Decodes local files in bounded buffers and uses the same archive and chunk
 /// format as live capture. The caller publishes the staging folder atomically.
 enum AudioImport {
-    static func prepare(from source: URL, in folder: URL) throws -> (duration: Double, chunks: [AudioChunk]) {
-        let ext = source.pathExtension.lowercased()
-        guard ["mp3", "m4a", "wav"].contains(ext) else {
-            throw CaptureError.message(tr("请选择 MP3、M4A 或 WAV 录音。", "Choose an MP3, M4A or WAV recording."))
-        }
+    private static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    static let supportedExtensions = videoExtensions.union(["mp3", "m4a", "wav", "aac", "flac", "aiff", "aif", "caf"])
+    static let allowedContentTypes: [UTType] = [.mp3, .mpeg4Audio, .wav, .aiff, .mpeg4Movie, .quickTimeMovie]
+        + ["m4v", "aac", "flac", "caf"].compactMap { UTType(filenameExtension: $0) }
+
+    static var unsupportedMessage: String {
+        tr("请选择受支持的音视频文件，例如 MP3、M4A、WAV、MP4 或 MOV。",
+           "Choose a supported audio or video file such as MP3, M4A, WAV, MP4 or MOV.")
+    }
+
+    static func isSupported(_ url: URL) -> Bool {
+        url.isFileURL && supportedExtensions.contains(url.pathExtension.lowercased())
+    }
+
+    static func prepare(from source: URL, in folder: URL) async throws -> (duration: Double, chunks: [AudioChunk]) {
+        guard isSupported(source) else { throw CaptureError.message(unsupportedMessage) }
         let accessing = source.startAccessingSecurityScopedResource()
         defer { if accessing { source.stopAccessingSecurityScopedResource() } }
         let resolvedSource = source.resolvingSymlinksInPath()
         guard try resolvedSource.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
-            throw CaptureError.message(tr("请选择一个音频文件。", "Choose an audio file."))
+            throw CaptureError.message(tr("请选择一个音视频文件。", "Choose an audio or video file."))
         }
-        let original = folder.appendingPathComponent("original.\(ext)")
-        try FileManager.default.copyItem(at: resolvedSource, to: original)
         try Task.checkCancellation()
 
-        var decoder: ExtAudioFileRef?
-        try check(ExtAudioFileOpenURL(original as CFURL, &decoder))
-        guard let decoder else { throw CaptureError.message(tr("无法打开录音。", "Could not open the recording.")) }
-        defer { ExtAudioFileDispose(decoder) }
-
-        var originalFormat = AudioStreamBasicDescription()
-        var formatSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
-        try check(ExtAudioFileGetProperty(decoder, kExtAudioFileProperty_FileDataFormat, &formatSize, &originalFormat))
-        let channels = originalFormat.mChannelsPerFrame
-        guard (1...32).contains(channels) else {
-            throw CaptureError.message(tr("此录音的声道数不受支持。", "The recording has an unsupported channel count."))
+        let asset = AVURLAsset(url: resolvedSource)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let firstTrack = audioTracks.first else {
+            if videoExtensions.contains(source.pathExtension.lowercased()) {
+                throw CaptureError.message(tr("该视频不包含可转写的音轨。", "This video does not contain an audio track to transcribe."))
+            }
+            throw CaptureError.message(tr("文件没有可转写的音频。", "The file contains no audio to transcribe."))
         }
-        let rate = CaptureTrack.rate
-        let frameBytes = UInt32(MemoryLayout<Float>.size) * channels
-        var decodedFormat = AudioStreamBasicDescription(mSampleRate: rate, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagsNativeFloatPacked, mBytesPerPacket: frameBytes, mFramesPerPacket: 1,
-            mBytesPerFrame: frameBytes, mChannelsPerFrame: channels, mBitsPerChannel: 32, mReserved: 0)
-        try check(ExtAudioFileSetProperty(decoder, kExtAudioFileProperty_ClientDataFormat, formatSize, &decodedFormat))
+
+        let reader = try AVAssetReader(asset: asset)
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: true
+        ]
+        let output: AVAssetReaderOutput = audioTracks.count == 1
+            ? AVAssetReaderTrackOutput(track: firstTrack, outputSettings: settings)
+            : AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: settings)
+        output.alwaysCopiesSampleData = false
+        let decodeError = CaptureError.message(tr("无法解码音频。", "Could not decode the audio."))
+        guard reader.canAdd(output) else { throw decodeError }
+        reader.add(output)
+        guard reader.startReading() else { throw reader.error ?? decodeError }
+        defer { if reader.status == .reading { reader.cancelReading() } }
 
         let directory = MeetingFiles.chunks(in: folder)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let track = try CaptureTrack(source: "imported", directory: folder, chunks: directory)
-        let bufferFrames: UInt32 = 8192
-        let channelCount = Int(channels)
-        var decoded = [Float](repeating: 0, count: Int(bufferFrames) * channelCount)
         var chunks: [AudioChunk] = []
-        var frames: Int64 = 0
         while true {
             try Task.checkCancellation()
-            var count = bufferFrames
-            let status = decoded.withUnsafeMutableBytes { bytes in
-                let audio = AudioBuffer(mNumberChannels: channels, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress)
-                var list = AudioBufferList(mNumberBuffers: 1, mBuffers: audio)
-                return ExtAudioFileRead(decoder, &count, &list)
-            }
-            try check(status)
-            if count == 0 { break }
-
-            // Keep speech on either stereo channel. Requesting mono directly
-            // can make Core Audio select just the first channel on some files.
-            var mono = [Float](repeating: 0, count: Int(count))
-            for frame in mono.indices {
-                let offset = frame * channelCount
-                var sum: Float = 0
-                for channel in 0..<channelCount { sum += decoded[offset + channel] }
-                mono[frame] = sum / Float(channelCount)
-            }
+            guard let sample = output.copyNextSampleBuffer() else { break }
+            if CMSampleBufferGetNumSamples(sample) == 0 { continue }
+            let mono = try track.convert(sample, averagingChannels: true)
             try track.appendContinuous(mono) { chunks.append($0) }
-            frames += Int64(count)
         }
-        guard frames > 0 else { throw CaptureError.message(tr("文件没有可转写的音频。", "The file contains no audio to transcribe.")) }
+        try Task.checkCancellation()
+        guard reader.status == .completed else { throw reader.error ?? decodeError }
         try track.finish { chunks.append($0) }
-        return (Double(frames) / rate, chunks)
-    }
-
-    private static func check(_ status: OSStatus) throws {
-        guard status == noErr else {
-            throw CaptureError.message(tr("无法解码录音（\(status)）。", "Could not decode the recording (\(status))."))
+        guard track.writtenFrames > 0 else {
+            throw CaptureError.message(tr("文件没有可转写的音频。", "The file contains no audio to transcribe."))
         }
+        return (Double(track.writtenFrames) / CaptureTrack.rate, chunks)
     }
 }

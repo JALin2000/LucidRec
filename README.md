@@ -1,38 +1,62 @@
 <div align="center">
 
-<img src="Resources/Brand/AppIcon-preview.png" width="96" alt="LocalVerbatim icon">
+<img src="Resources/Brand/AppIcon-preview.png" width="96" alt="LucidRec icon">
 
-# LocalVerbatim
+# LucidRec
 
-**Private, local meeting recording and English/Mandarin transcription for Apple Silicon Macs.**
+**Private, offline meeting recorder and Mandarin / English / Cantonese transcriber for Apple Silicon Macs.**
 
 `Apple Silicon` · `macOS 15+` · `Qwen3-ASR-1.7B (MLX)` · `Apache-2.0`
 
-**[Download v0.5.0 Preview DMG](https://github.com/JALin2000/LocalVerbatim/releases/download/v0.5.0-preview.1/LocalVerbatim-0.5.0-preview-mac-arm64.dmg)** (~117 MB) · [Release Notes & Checksums](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1) · [简体中文](README.zh-CN.md)
+**[Download Latest Release](https://github.com/JALin2000/LocalVerbatim/releases)** · [简体中文](README.zh-CN.md)
 
 </div>
 
+> [!IMPORTANT]
+> **First launch on macOS 15+:** Open the DMG and drag **LucidRec** to **Applications**. Because this free, open-source build is not notarized with a paid Apple Developer account, macOS may show **“LucidRec.app” Not Opened** on first launch. Click **Done** (do **not** click **Move to Bin**), then allow it once using either method:
+>
+> 1. **System Settings (easiest):** Open **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway**, and confirm with your Mac password. [Apple’s guide](https://support.apple.com/en-us/102445)
+> 2. **Terminal (one line):**
+>
+>    ```sh
+>    xattr -dr com.apple.quarantine /Applications/LucidRec.app
+>    ```
+>
+> *(Note: If you download the earlier v0.5.0 preview DMG, its app bundle is still named `LocalVerbatim.app`.)*
+
 ---
 
-LocalVerbatim captures your microphone and computer audio as separate local tracks, transcribes both on-device with MLX, and keeps your original recordings, transcripts, and notes together in one offline workspace.
+LucidRec records your microphone and computer audio into separate local tracks, transcribes everything on-device with MLX, and keeps your recordings, transcripts, and meeting notes organized in one clean offline workspace—no meeting bots, no cloud uploads, no subscriptions.
 
 ## Highlights
 
-- **Dual-Track Capture & Audio Import** — Record your microphone (`Me`) and computer playback (`Participants`) into separate WAV files without any meeting bot, or import existing `MP3`, `M4A`, and `WAV` recordings.
-- **100% On-Device AI** — Runs [Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) natively on Apple Silicon via MLX for English, Mandarin, and mixed-language speech. Choose between [BF16](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-bf16) (higher accuracy, 4.08 GB) and [8-bit](https://huggingface.co/mlx-community/Qwen3-ASR-1.7B-8bit) (lower memory, 2.47 GB), verified against pinned hashes in [model-manifest.json](engine/model-manifest.json) and [model-manifest-8bit.json](engine/model-manifest-8bit.json).
-- **Live Draft + Second Pass** — Generates incremental transcripts while you record, then optionally runs a full-context second pass after stopping. Original transcripts are always preserved, and you can stop, resume, rerun with updated terminology, or compare earlier passes.
-- **Terminology & Clean Reading** — Save reusable terminology templates, inherit terms from your last recorded meeting, and toggle conservative filler reduction (plus Chinese repetition cleanup in second-pass text) without altering saved model output.
-- **Complete Local Workspace** — Side-by-side notes, click-to-play timestamps, `TXT` / `Markdown` / `SRT` export, recoverable Trash deletion, Chinese/English UI, light/dark mode, and optional Dock hiding for shortcut-started recordings.
+- **Dual-Track Recording & Media Import**
+  - Captures your microphone (`Me`) and computer audio (`Participants`) into separate WAV tracks with no meeting bot.
+  - Import existing **audio or video** files (`mp4`, `mov`, `m4v`, `mp3`, `m4a`, `wav`, `aac`, `flac`, `aiff`, `caf`) via the **Import** button or by **dragging and dropping** directly onto the window or any folder—audio is stripped automatically without duplicating large video files.
+- **100% On-Device Multilingual AI (`Qwen3-ASR-1.7B` via MLX)**
+  - Supports **Mandarin, English, Cantonese, and mixed-language** conversations (auto-detect or lock to a specific language).
+  - Choose between **Standard (BF16, 4.08 GB)** and **Compact (8-bit, 2.47 GB)**, switchable anytime right from the footer bar.
+  - **Smart Download Routing:** Automatically chooses between Hugging Face and the China mirror (`hf-mirror.com`), with fallback if one source is unreachable.
+- **Live Draft + Fast Batched Second Pass + Precise Timestamps**
+  - Streams an incremental draft while recording, then runs a batched parallel second pass over the full recording with improved context, silence gating, and spoken-repeat cleanup.
+  - Original transcripts and earlier second passes are **always preserved** so you can switch and compare anytime.
+  - Optional **Precise Timestamps add-on** (`Qwen3-ForcedAligner-0.6B`, ~1.28 GB) aligns sentence boundaries so clicking any line plays **just that sentence** (with an in-place Stop button).
+- **Terminology Templates, Notes & Unlimited Nested Folders**
+  - Save reusable terminology and meeting background templates, edit terms anytime, and get a gentle prompt to re-run the second pass with your updates.
+  - Organize meetings into **unlimited nested folders** reflected directly on disk, with drag-and-drop filing, Finder reveal, full-canvas meeting notes, lossless filler/repetition reduction, and `TXT` / `Markdown` / `SRT` export.
+- **Safe Memory Guard & Native macOS Polish**
+  - Adjustable **memory safety limit** (default 75%, editable from Settings or the footer bar). If memory hits the cap, transcription pauses smoothly while **recording keeps saving uninterrupted**.
+  - Guided 4-step setup, instant English / Simplified Chinese switching, Light / Dark / System themes, customizable global shortcuts, menu bar controls, and optional Dock hiding for shortcut-started recordings.
 
 ## Quick Start
 
-1. **Install** — Download the [v0.5.0 Preview DMG](https://github.com/JALin2000/LocalVerbatim/releases/download/v0.5.0-preview.1/LocalVerbatim-0.5.0-preview-mac-arm64.dmg) (includes Python and MLX runtime; no Homebrew or Xcode needed) and drag **LocalVerbatim** to **Applications**.
+1. **Install** — Open the DMG and drag **LucidRec** to **Applications** (Python and MLX are bundled).
+2. **Walk through the 4-step setup** — Pick your interface & default speech language, download a speech model, optionally add the precise timestamps pack, and grant **Microphone** and **Screen & System Audio Recording** permissions.
+3. **Record or drop a file** — Run the quick 10-second audio check, then start recording—or drag any audio/video file straight into the window.
 
-   > [!NOTE]
-   > The v0.5.0 preview DMG is ad-hoc signed and not notarized by Apple. On first launch, macOS may require **System Settings → Privacy & Security → Open Anyway** (managed Macs may restrict unnotarized apps). See the [installation guide](docs/INSTALL.md) for details.
+### Upgrading from LocalVerbatim / LocalScribe
 
-2. **Set up model & permissions** — Launch the app, pick English or 简体中文, download or import your preferred model (`8-bit` recommended for ≤ 8 GB RAM; `BF16` for > 8 GB RAM), and grant **Microphone** and **Screen & System Audio Recording** permissions.
-3. **Verify & record** — Run **Settings → Recording → Run 10-second audio test** to confirm both sources receive audio, then start recording from the window, menu bar, or global shortcuts.
+Your existing recordings, folders, transcripts, notes, downloaded models, and settings are **preserved automatically** (LucidRec continues using the same local data directory). Simply quit the old app, drag **LucidRec** to **Applications**, and remove the old `.app` bundle. Because the app name changed on an unnotarized build, macOS may ask you to re-allow Microphone / Screen & System Audio Recording once in **System Settings → Privacy & Security**.
 
 ## Global Shortcuts
 
@@ -42,44 +66,49 @@ LocalVerbatim captures your microphone and computer audio as separate local trac
 | Stop recording | `⌃⌥S` (`Control + Option + S`) |
 | Show main window | `⌃⌥L` (`Control + Option + L`) |
 
-All shortcuts can be customized in **Settings → Shortcuts**, where you can also enable **Hide the Dock icon for shortcut-started recordings** (the menu-bar icon remains visible).
+Customize shortcuts or enable **Hide the Dock icon for shortcut-started recordings** in **Settings → Shortcuts**.
 
 ## Requirements
 
 | Item | Requirement |
 |---|---|
 | **Mac & OS** | Apple Silicon Mac, macOS 15 or later |
-| **Memory** | 16 GB recommended (`8-bit`: 2.47 GB, `BF16`: 4.08 GB; auto-stops transcription at 90% RAM while keeping audio) |
-| **Storage** | 6 GB+ for app and model, plus ~230 MB/hour for dual-track 16 kHz mono PCM16 recordings |
-| **Network** | Needed only for initial model download; recording and transcription work offline |
+| **Memory** | 16 GB recommended (8 GB works with the 8-bit model). Adjustable memory cap defaults to 75% in **Settings → Performance & memory**. |
+| **Storage** | 6 GB+ for the app and speech model, ~1.28 GB for optional precise timestamps, ~230 MB/hour for dual-track 16 kHz PCM16 recordings |
+| **Network** | Required only when downloading models; recording and transcription are 100% offline |
 
-## How Meetings Are Stored
+## How Files Are Stored
 
-Each meeting is stored in a self-contained folder under `date · title [ID]/`:
+Meetings live as clean, self-contained folders inside your recordings library (and mirror any nested folders you create in the sidebar):
 
 ```text
-YYYY-MM-DD HH-MM · Meeting Title [ID]/
-├── microphone.wav          # Full microphone track
-├── system.wav              # Full computer audio track
-├── Transcripts/            # Auto-exported TXT, Markdown, and SRT
-└── .localverbatim/         # Metadata, notes, chunks, and pass history
+Recordings/
+└── Optional Folder/
+    └── YYYY-MM-DD HH-MM · Meeting Title [ID]/
+        ├── microphone.wav          # Full microphone track (or imported.wav for imports)
+        ├── system.wav              # Full computer audio track
+        ├── Transcripts/            # Auto-exported TXT, Markdown, and SRT
+        └── .localverbatim/         # Metadata, notes, chunks, and second-pass history
 ```
-
-Upgrading from **LocalScribe** automatically preserves your existing recordings, models, settings, and terminology templates.
 
 ## Good to Know
 
-- **Source labels, not speaker diarization**: `Me` and `Participants` identify the audio track (`microphone` vs. `system`), rather than separating multiple remote speakers by voice.
-- **Use headphones**: There is no acoustic echo cancellation yet; headphones prevent speaker audio from re-entering the microphone track.
-- **Review key details**: Severe decoder repetition loops trigger bounded local retries, though rare names, numbers, and language switches should still be verified against playback.
-- **Local-first scope**: Cloud sync, automatic AI summaries, calendar integration, and an auto-updater are intentionally not included.
+- **Track labels, not speaker diarization:** `Me` and `Participants` correspond to microphone vs. computer audio. Single-track imported audio/video shows timestamps without a speaker label.
+- **Headphones recommended:** Acoustic echo cancellation is not built in yet, so headphones keep computer playback out of your microphone track.
+- **Intentionally offline:** Cloud sync, calendar hooks, and auto-updaters are intentionally omitted so your meetings stay strictly on your Mac.
+
+## Feedback & Issues
+
+Found a bug, have a feature idea, or ran into something annoying? Just open an **[Issue](https://github.com/JALin2000/LocalVerbatim/issues)** in English or Chinese.
+
+No need for a strict template or exhaustive reproduction steps—describe what happened in plain words or drop in a screenshot, and we'll take it from there. The only ask: **please do not attach private meeting recordings or real transcripts** to public issues.
 
 ## Build from Source & Docs
 
 ```sh
 git clone https://github.com/JALin2000/LocalVerbatim.git && cd LocalVerbatim
 bash setup.command
-open LocalVerbatim.app
+open LucidRec.app
 ```
 
 | Guide | Link |
@@ -89,6 +118,6 @@ open LocalVerbatim.app
 | Local data & network behavior | [docs/PRIVACY.md](docs/PRIVACY.md) |
 | Release history | [CHANGELOG.md](CHANGELOG.md) |
 
-## License & Contributing
+## License
 
-Original code, documentation, and icon artwork are licensed under [Apache-2.0](LICENSE) (see [NOTICE](NOTICE)). Bundled third-party packages and Qwen3-ASR weights retain their own licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Contributions are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md) (please keep real meeting recordings and transcripts out of public issues).
+Original code, documentation, and icon artwork are licensed under [Apache-2.0](LICENSE) (see [NOTICE](NOTICE)). Bundled third-party packages and Qwen3-ASR weights retain their own licenses in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). Pull requests and ideas are always welcome ([CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)).

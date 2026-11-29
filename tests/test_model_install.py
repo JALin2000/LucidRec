@@ -4,8 +4,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import types
+from urllib.error import HTTPError, URLError
 
 spec = importlib.util.spec_from_file_location('manage_model', Path(__file__).parents[1] / 'engine/manage_model.py')
 manager = importlib.util.module_from_spec(spec)
@@ -42,9 +43,10 @@ class ModelInstallTests(unittest.TestCase):
 
     def test_interrupted_download_resumes_same_stage_then_verifies(self):
         attempts = []
-        def snapshot_download(repo, revision, local_dir, allow_patterns, token):
+        def snapshot_download(repo, revision, local_dir, allow_patterns, token, endpoint):
             attempts.append(local_dir)
             self.assertEqual((repo, revision, token), ('example/model', 'pinned', False))
+            self.assertEqual(endpoint, manager.OFFICIAL_ENDPOINT)
             (local_dir / 'config.json').write_bytes(self.files['config.json'])
             if len(attempts) == 1:
                 (local_dir / '.partial').write_bytes(b'partial')
@@ -52,8 +54,44 @@ class ModelInstallTests(unittest.TestCase):
             self.assertTrue((local_dir / '.partial').exists())
             (local_dir / 'model.safetensors').write_bytes(self.files['model.safetensors'])
         with patch.dict('sys.modules', {'huggingface_hub': types.SimpleNamespace(snapshot_download=snapshot_download)}):
-            with self.assertRaises(ConnectionError): manager.install(self.destination, self.manifest)
+            with self.assertRaises(ConnectionError): manager.install(self.destination, self.manifest, download_source='official')
             self.assertFalse((self.destination / 'model').exists())
-            target = manager.install(self.destination, self.manifest)
+            target = manager.install(self.destination, self.manifest, download_source='official')
         self.assertEqual(attempts[0], attempts[1])
         self.assertEqual((target / 'model.safetensors').read_bytes(), self.files['model.safetensors'])
+
+    def test_auto_probes_official_and_mirror_first_only_for_connectivity_failures(self):
+        official, mirror = manager.OFFICIAL_ENDPOINT, manager.CN_MIRROR_ENDPOINT
+        with patch.object(manager, 'urlopen') as probe:
+            self.assertEqual(manager.choose_endpoints('official', 'example/model'), [official])
+            self.assertEqual(manager.choose_endpoints('cn_mirror', 'example/model'), [mirror])
+            probe.assert_not_called()
+            probe.return_value = MagicMock()
+            probe.return_value.__enter__.return_value.status = 200
+            self.assertEqual(manager.choose_endpoints('auto', 'example/model'), [official, mirror])
+            self.assertEqual(probe.call_args.args[0].full_url, f'{official}/api/models/example/model')
+            self.assertEqual(probe.call_args.args[0].method, 'HEAD')
+            self.assertEqual(probe.call_args.kwargs['timeout'], 3.0)
+            for error, expected in [(TimeoutError(), [mirror, official]), (URLError('DNS'), [mirror, official]),
+                                    (HTTPError('', 503, '', {}, None), [mirror, official]),
+                                    (HTTPError('', 404, '', {}, None), [official, mirror])]:
+                probe.side_effect = error
+                self.assertEqual(manager.choose_endpoints('auto', 'example/model'), expected)
+
+    def test_auto_fallback_reuses_stage_and_checks_hashes(self):
+        attempts = []
+        def download(repo, *, local_dir, endpoint, **kwargs):
+            attempts.append((local_dir, endpoint))
+            if len(attempts) == 1:
+                (local_dir / 'config.json').write_bytes(self.files['config.json'])
+                raise ConnectionResetError()
+            self.assertEqual((local_dir / 'config.json').read_bytes(), self.files['config.json'])
+            (local_dir / 'model.safetensors').write_bytes(b'x' * len(self.files['model.safetensors']))
+
+        with (patch.dict('sys.modules', {'huggingface_hub': types.SimpleNamespace(snapshot_download=download)}),
+              patch.object(manager, 'urlopen', side_effect=TimeoutError())):
+            with self.assertRaisesRegex(ValueError, 'checksum'):
+                manager.install(self.destination, self.manifest)
+        stage = self.destination / '.download-model'
+        self.assertEqual(attempts, [(stage, manager.CN_MIRROR_ENDPOINT), (stage, manager.OFFICIAL_ENDPOINT)])
+        self.assertFalse((self.destination / 'model').exists())

@@ -87,6 +87,7 @@ final class HotkeyManager: ObservableObject {
 }
 
 struct ShortcutRecorder: NSViewRepresentable {
+    @Environment(\.locale) private var locale
     var value: Shortcut
     var changed: (Shortcut) -> Void
     func makeNSView(context: Context) -> RecorderButton {
@@ -95,6 +96,7 @@ struct ShortcutRecorder: NSViewRepresentable {
     }
     static func dismantleNSView(_ button: RecorderButton, coordinator: ()) { button.stopListening() }
     func updateNSView(_ button: RecorderButton, context: Context) {
+        let _ = locale
         button.changed = changed; button.savedTitle = value.display
         if !button.listening { button.title = value.display }
         button.setAccessibilityLabel(tr("设置快捷键：", "Set shortcut: ") + value.display)
@@ -105,7 +107,12 @@ final class RecorderButton: NSButton {
     var changed: ((Shortcut) -> Void)?
     var listening = false
     var savedTitle = ""
+    // The native bezel and title inherit their semantic colors from the window.
     override var acceptsFirstResponder: Bool { true }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
     @objc func begin() {
         HotkeyManager.shared.beginEditing()
         listening = true; title = tr("请按快捷键…", "Press shortcut…"); window?.makeFirstResponder(self)

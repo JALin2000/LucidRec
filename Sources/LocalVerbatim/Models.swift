@@ -1,9 +1,12 @@
 import Foundation
 
 enum AppIdentity {
-    static let englishName = "LocalVerbatim"
-    static let chineseName = "本地逐字稿"
+    static let englishName = "LucidRec"
+    static let chineseName = "澄录"
     static var displayName: String { tr(chineseName, englishName) }
+    static func displayName(for interfaceLanguage: String) -> String {
+        AppSettings.isChinese(for: interfaceLanguage) ? chineseName : englishName
+    }
 
     // Stable identifiers from the original installation. A display-name change
     // must not create an empty library, lose templates, or move audio paths.
@@ -15,6 +18,36 @@ enum AppIdentity {
     }
 }
 
+enum SpeechLanguage: String, CaseIterable, Codable, Identifiable {
+    case mandarin = "Chinese"
+    case english = "English"
+    case cantonese = "Cantonese"
+
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .mandarin: return tr("普通话", "Mandarin")
+        case .english: return tr("英语", "English")
+        case .cantonese: return tr("粤语", "Cantonese")
+        }
+    }
+
+    static func selected(from raw: String) -> Set<Self> {
+        Set(raw.split(separator: ",").compactMap {
+            Self(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines))
+        })
+    }
+
+    static func encode(_ selected: Set<Self>) -> String {
+        allCases.filter { selected.contains($0) }.map(\.rawValue).joined(separator: ",")
+    }
+
+    static func summary(for raw: String) -> String {
+        let selection = selected(from: raw)
+        return selection.isEmpty ? tr("自动", "Auto") : allCases.filter { selection.contains($0) }.map(\.label).joined(separator: " · ")
+    }
+}
+
 enum ModelVariant: String, Codable, CaseIterable {
     case bf16, quantized = "8bit"
 
@@ -23,9 +56,22 @@ enum ModelVariant: String, Codable, CaseIterable {
     }
 
     var directory: String { "Qwen3-ASR-1.7B-" + rawValue }
-    var title: String { self == .bf16 ? "BF16" : tr("8 位量化", "8-bit quantized") }
+    var title: String { self == .bf16 ? tr("标准版 (BF16)", "Standard (BF16)") : tr("轻量版 (8-bit)", "Lightweight (8-bit)") }
+    var plainDescription: String {
+        switch self {
+        case .bf16: return tr("识别更准，适合内存超过 8 GB 的 Mac", "Higher accuracy, best for Macs with more than 8 GB memory")
+        case .quantized: return tr("更省电脑内存，适合 8 GB 内存或同时开很多软件", "Uses less memory, best for 8 GB Macs or multitasking")
+        }
+    }
     var downloadSize: String { self == .bf16 ? "4.08 GB" : "2.47 GB" }
     var downloadBytes: Int64 { self == .bf16 ? 4_080_000_000 : 2_470_000_000 }
+}
+
+enum AlignerModel {
+    static let directory = "Qwen3-ForcedAligner-0.6B-8bit"
+    static let variantKey = "aligner_8bit"
+    static let downloadSize = "1.28 GB"
+    static let downloadBytes: Int64 = 1_280_000_000
 }
 
 enum AppPaths {
@@ -68,11 +114,17 @@ enum AppPaths {
         let variant = modelVariant
         return installedModel(variant) ?? AppSettings.shared.modelCacheDirectory.appendingPathComponent(variant.directory)
     }
+    static func installedAligner() -> URL? {
+        let folder = AppSettings.shared.modelCacheDirectory.appendingPathComponent(AlignerModel.directory, isDirectory: true)
+        return ["config.json", "model.safetensors"].allSatisfy {
+            (try? folder.appendingPathComponent($0).resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        } ? folder : nil
+    }
     static var python: URL { root.appendingPathComponent("runtime/bin/python") }
     static var worker: URL { root.appendingPathComponent("engine/worker.py") }
 }
 
-struct TranscriptSegment: Codable, Identifiable {
+struct TranscriptSegment: Codable, Equatable, Identifiable {
     var id: String
     var source: String
     var start: Double
@@ -120,15 +172,20 @@ struct RefinementRun: Codable, Identifiable {
     var completedIDs: [String] = []
     var segments: [TranscriptSegment] = []
     var isActive: Bool { ["waiting", "planning", "queued", "running"].contains(state) }
-    var outstanding: [AudioChunk] { chunks.filter { !completedIDs.contains($0.id) } }
+    var outstanding: [AudioChunk] {
+        let completed = Set(completedIDs)
+        return chunks.filter { !completed.contains($0.id) }
+    }
     var fraction: Double { chunks.isEmpty ? (state == "complete" ? 1 : 0) : Double(completedIDs.count) / Double(chunks.count) }
 }
 
 struct Meeting: Codable, Identifiable {
     var id = UUID().uuidString
     var directoryName: String? = nil
+    var folderPath: String? = nil
     var title = tr("未命名会议", "Untitled meeting")
     var created = Date()
+    var recordingStartedAt: Date?
     var duration: Double = 0
     var peakMemoryGB: Double?
     var status = "draft"
@@ -146,19 +203,30 @@ struct Meeting: Codable, Identifiable {
     var chunks: [AudioChunk] = []
     var completedIDs: [String] = []
     var segments: [TranscriptSegment] = []
+    var parentFolder: URL {
+        MeetingFiles.safeRelativeFolderPath(folderPath).map {
+            AppPaths.recordings.appendingPathComponent($0, isDirectory: true)
+        } ?? AppPaths.recordings
+    }
     var folder: URL {
         let name = directoryName.flatMap { value in
-            value != "." && value != ".." && !value.contains("/") && !value.contains("\\") && !value.contains("\0") ? value : nil
-        } ?? id
-        return AppPaths.recordings.appendingPathComponent(name, isDirectory: true)
+            MeetingFiles.safeRelativeFolderPath(value) != nil && !value.contains("/") ? value : nil
+        } ?? MeetingFiles.safeIdentifier(id)
+        return parentFolder.appendingPathComponent(name, isDirectory: true)
     }
     var ordered: [TranscriptSegment] { segments.sorted { $0.start == $1.start ? $0.source < $1.source : $0.start < $1.start } }
-    var outstanding: [AudioChunk] { chunks.filter { !completedIDs.contains($0.id) } }
+    var outstanding: [AudioChunk] {
+        let completed = Set(completedIDs)
+        return chunks.filter { !completed.contains($0.id) }
+    }
     var hints: RecognitionHints { RecognitionHints(templateID: templateID, vocabulary: vocabulary ?? "", context: recognitionContext ?? "") }
 
     func ordered(version: String) -> [TranscriptSegment] {
-        guard let run = refinementRun(version: version) else { return ordered }
-        return run.segments.sorted { $0.start == $1.start ? $0.source < $1.source : $0.start < $1.start }
+        unsortedSegments(version: version).sorted { $0.start == $1.start ? $0.source < $1.source : $0.start < $1.start }
+    }
+
+    func unsortedSegments(version: String) -> [TranscriptSegment] {
+        refinementRun(version: version)?.segments ?? segments
     }
 
     static func historyVersion(_ run: RefinementRun) -> String { "refinement:\(run.id)" }
@@ -175,24 +243,29 @@ struct Meeting: Codable, Identifiable {
     }
 
     func displayText(_ text: String, version: String, reduceFillers: Bool) -> String {
-        guard reduceFillers else { return text }
-        let clean = FillerReducer.reduce(text, reduceRepetitions: refinementRun(version: version) != nil)
-        return clean.isEmpty ? tr("（语气词已省略）", "(Filler words omitted)") : clean
+        reduceFillers ? FillerReducer.reduce(text, reduceRepetitions: true) : text
+    }
+
+    func visibleSegments(version: String, reduceFillers: Bool) -> [(segment: TranscriptSegment, text: String)] {
+        ordered(version: version).compactMap { segment in
+            let text = displayText(segment.text, version: version, reduceFillers: reduceFillers)
+            return text.isEmpty ? nil : (segment, text)
+        }
     }
 
     func exportText(format: String, version: String = "original", reduceFillers: Bool = false) -> String {
-        let ordered = ordered(version: version).map { segment -> TranscriptSegment in
-            var value = segment
-            value.text = displayText(segment.text, version: version, reduceFillers: reduceFillers)
-            return value
-        }
+        let visible = visibleSegments(version: version, reduceFillers: reduceFillers)
         let heading = refinementRun(version: version) != nil ? title + tr(" · 二次识别", " · Second pass") : title
         if format == "srt" {
-            return ordered.enumerated().map { i, s in
-                "\(i + 1)\n\(srtTime(s.start)) --> \(srtTime(s.end))\n[\(s.speaker)] \(s.text)\n"
+            return visible.enumerated().map { i, row in
+                let speaker = row.segment.source == "imported" ? "" : "[\(row.segment.speaker)] "
+                return "\(i + 1)\n\(srtTime(row.segment.start)) --> \(srtTime(row.segment.end))\n\(speaker)\(row.text)\n"
             }.joined(separator: "\n")
         }
-        let lines = ordered.map { "[\(clockText($0.start))] \($0.speaker): \($0.text)" }.joined(separator: "\n\n")
+        let lines = visible.map { row in
+            let speaker = row.segment.source == "imported" ? "" : "\(row.segment.speaker): "
+            return "[\(clockText(row.segment.start))] \(speaker)\(row.text)"
+        }.joined(separator: "\n\n")
         if format == "md" {
             return "# \(heading)\n\n\(formattedDate(created, time: true)) · \(clockText(duration))\n\n## \(tr("逐字稿", "Transcript"))\n\n\(lines)\n\n## \(tr("我的笔记", "My notes"))\n\n\(notes)\n"
         }

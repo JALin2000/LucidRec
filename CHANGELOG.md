@@ -9,6 +9,17 @@ Version 0.4.7 is the first public source snapshot; 0.4.8 adds the first unnotari
 - Disable Hugging Face telemetry and implicit token use in the command-line model installer as well as the app.
 - Correct the SwiftPM macOS deployment declaration for Swift tools 5.10.
 
+## 0.6.0 — LucidRec (澄录)
+
+- Rename the app and packaged bundle to **LucidRec** (**澄录**) with a refreshed neutral-gray and blue UI and matching original icon, while preserving the existing bundle identifier, local data directory, recordings, models, and settings.
+- Add Cantonese (`粤语`) and flexible multilingual speech language selection, plus a cleaner four-step setup guide and interactive footer model/memory controls.
+- Speed up second-pass transcription with batched parallel decoding (`batch_size > 1`), longer 45–60s pause-aware windows, voiced-island silence gating, and broader Chinese/English spoken-repeat cleanup.
+- Add optional `Qwen3-ForcedAligner-0.6B` precise sentence timestamps and per-segment bounded playback with an in-place Stop control.
+- Add video import (`mp4`, `mov`, `m4v`) with audio-only extraction, main-window and folder-targeted drag-and-drop import with automatic filename deduplication, and unlimited nested folder organization on disk.
+- Add automatic Hugging Face / China mirror (`hf-mirror.com`) model download routing and an adjustable memory safety limit (default 75%) that pauses transcription without interrupting recording.
+- Fix live multi-channel audio downmix, worker immediate-exit message delivery, UI scroll/settings lag, whole-row transcript copy hover, blank notes full-canvas click-to-type, dark/light theme synchronization, native menu bar icon contrast, and live interface language switching.
+- Remove the legacy Classic UI and optimize the release binary and bundled runtime footprint.
+
 ## 0.5.0 — setup and model choice
 
 - Start in the system-selected language and let users switch between English and Simplified Chinese directly in the setup guide.

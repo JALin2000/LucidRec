@@ -15,12 +15,14 @@ struct RecoveryChecks {
         try invalidFormatsStayUntouched()
         try halfWrittenSample()
         try adaptivePauseRecovery()
+        try refusesLinkedChunkDirectory()
         print("PASS: recovery repairs checkpoint headers; reconstructs missing/tail jobs; rebases moved paths; preserves completed IDs and existing files; is idempotent; handles silence, empty archives, exact boundaries, invalid formats and partial samples")
     }
 
     private static func missingTailMovedPathsAndHeader() throws {
         var meeting = Meeting()
         meeting.status = "interrupted"
+        meeting.folderPath = "Projects/Archive/Weekly"
         let chunks = meeting.folder.appendingPathComponent("chunks")
         try FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
         let archive = meeting.folder.appendingPathComponent("microphone.wav")
@@ -148,6 +150,27 @@ struct RecoveryChecks {
         let legacy = try RecordingRecovery.recover(meeting)
         precondition(legacy.completedIDs == meeting.completedIDs)
         precondition(legacy.chunks.first!.end == 18 && legacy.chunks.last!.start == 17.25)
+    }
+
+    private static func refusesLinkedChunkDirectory() throws {
+        var meeting = Meeting()
+        meeting.folderPath = "Projects/Protected"
+        let fm = FileManager.default
+        let somewhereElse = AppPaths.dataRoot.appendingPathComponent("outside")
+        try fm.createDirectory(at: somewhereElse, withIntermediateDirectories: true)
+        try fm.createDirectory(at: MeetingFiles.working(in: meeting.folder), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: MeetingFiles.chunks(in: meeting.folder), withDestinationURL: somewhereElse)
+        let archive = meeting.folder.appendingPathComponent("microphone.wav")
+        try makeWave(archive, frames: 16000, declaredFrames: 0)
+        let initial = try prefix(archive)
+        do {
+            _ = try RecordingRecovery.recover(meeting)
+            preconditionFailure("Recovery accepted a linked chunk directory")
+        } catch {
+            let contents = try fm.contentsOfDirectory(atPath: somewhereElse.path)
+            let header = try prefix(archive)
+            precondition(contents.isEmpty && header == initial)
+        }
     }
 
     private static func makeWave(_ url: URL, frames: Int, declaredFrames: Int? = nil, silence: Bool = false) throws {

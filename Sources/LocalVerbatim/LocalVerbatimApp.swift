@@ -6,6 +6,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var store: MeetingStore?
     private var terminating = false
     func applicationDidFinishLaunching(_ notification: Notification) {
+        AppExperience.shared.applyAppearance()
         NSWindow.allowsAutomaticWindowTabbing = false
         NSApplication.shared.setActivationPolicy(.regular)
         NSApplication.shared.activate(ignoringOtherApps: true)
@@ -59,8 +60,9 @@ struct LocalVerbatimApp: App {
     var body: some Scene {
         Window(AppIdentity.displayName, id: "main") {
             ContentView(store: store, engine: store.engine, capture: store.capture)
+                .environment(\.locale, settings.locale)
+                .preferredColorScheme(settings.colorScheme)
                 .background(WindowConnector { window in
-                    window.title = AppIdentity.displayName
                     delegate.store = store; window.delegate = delegate
                     AppExperience.shared.registerMainWindow(window)
                     AppExperience.shared.attach(store)
@@ -76,6 +78,7 @@ struct LocalVerbatimApp: App {
                 Button(tr("设置…", "Settings…")) { AppExperience.shared.openSettings() }.keyboardShortcut(",")
             }
         }
+        .environment(\.locale, settings.locale)
         MenuBarExtra(AppIdentity.displayName, systemImage: store.recording && settings.options.recordingBadge ? "record.circle.fill" : "waveform") {
             Text(store.recording ? tr("正在录音 · ", "Recording · ") + clockText(store.elapsed) : AppIdentity.displayName)
             Button(tr("显示主窗口", "Show main window")) { AppExperience.shared.showMain() }
@@ -84,7 +87,9 @@ struct LocalVerbatimApp: App {
             else { Button(tr("开始录音", "Start recording")) { Task { await store.startRecording() } }.disabled(!store.canStart) }
             Button(tr("设置…", "Settings…")) { AppExperience.shared.openSettings() }
             Divider()
-            Button(tr("退出本地逐字稿", "Quit LocalVerbatim")) { NSApp.terminate(nil) }
+            Button(tr("退出澄录", "Quit LucidRec")) { NSApp.terminate(nil) }
         }
+        .environment(\.locale, settings.locale)
     }
+
 }

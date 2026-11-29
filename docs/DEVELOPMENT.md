@@ -23,7 +23,7 @@ Run the commands below from this directory, which contains `Package.swift` and `
 
 ```sh
 bash setup.command
-open LocalVerbatim.app
+open LucidRec.app
 ```
 
 Setup checks architecture and build tools, creates `runtime/` with arm64 Python 3.13.15, installs the pinned requirements, compiles Swift and ad-hoc signs the development app. It does not download a model unless `--download-model` is supplied. The first-run app guide can download/import the model instead.
@@ -69,10 +69,10 @@ Use fresh output paths; packaging refuses to overwrite existing products. The st
 release_work="$(mktemp -d /tmp/localverbatim-release.XXXXXX)"
 bash scripts/prepare_runtime.sh "$release_work/runtime-build"
 LOCALVERBATIM_BUILD_CACHE="$release_work/swift-cache" bash scripts/package_app.sh \
-  "$release_work/runtime-build/runtime" "$release_work/LocalVerbatim.app" --download-model
-bash scripts/package_dmg.sh "$release_work/LocalVerbatim.app" \
-  "$release_work/LocalVerbatim-0.5.0-preview-mac-arm64.dmg" --preview
-shasum -a 256 "$release_work/LocalVerbatim-0.5.0-preview-mac-arm64.dmg"
+  "$release_work/runtime-build/runtime" "$release_work/LucidRec.app" --download-model
+bash scripts/package_dmg.sh "$release_work/LucidRec.app" \
+  "$release_work/LucidRec.dmg" --preview
+shasum -a 256 "$release_work/LucidRec.dmg"
 ```
 
 `--download-model` produces an app without weights, ready for the first-run download/import guide. The runtime, engine, original icon, root license and collected third-party notices are copied into the app. Legal materials are in `Contents/Resources/Legal/`; the DMG also includes English/Chinese installation notes.

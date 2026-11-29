@@ -3,17 +3,17 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleExecutable</key>
-	<string>LocalVerbatim</string>
+	<string>LucidRec</string>
 	<key>CFBundleIdentifier</key>
 	<string>local.localscribe.meeting-recorder</string>
 	<key>CFBundleName</key>
-	<string>LocalVerbatim</string>
+	<string>LucidRec</string>
 	<key>CFBundleDisplayName</key>
-	<string>LocalVerbatim</string>
+	<string>LucidRec</string>
 	<key>CFBundleVersion</key>
-	<string>18</string>
+	<string>19</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.5.0</string>
+	<string>0.6.0</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleIconFile</key>
@@ -23,9 +23,9 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>LocalVerbatim records your microphone to create a transcript on this Mac. Audio stays on your device.</string>
+	<string>LucidRec records your microphone to create a transcript on this Mac. Audio stays on your device.</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>LocalVerbatim captures meeting audio played by your computer. It does not save screen images.</string>
+	<string>LucidRec captures meeting audio played by your computer. It does not save screen images.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Capture computer audio and transcribe it locally.</string>
 	<key>NSPrincipalClass</key>

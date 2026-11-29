@@ -52,10 +52,11 @@ struct TermTokenEditor: View {
             CommaTermField(text: Binding(get: { store.vocabularyDraft }, set: store.setVocabularyDraft),
                            placeholder: tr("输入人名、公司名或缩写，例如：张伟、Acme、API", "Names, companies, or abbreviations, e.g. Alex Chen, Acme, API"),
                            submit: store.commitVocabularyDraft)
-                .frame(height: 22 * AppSettings.shared.options.interfaceTextSize.scale)
+                .frame(height: 22 * settings.options.interfaceTextSize.scale)
             HStack(spacing: 5) {
-                Image(systemName: store.vocabularyFeedback.isEmpty ? "comma" : "checkmark.circle.fill")
-                Text(store.vocabularyFeedback.isEmpty ? tr("输入逗号或按回车，术语会变成独立标签。", "Type a comma or press Return to create a term chip.") : store.vocabularyFeedback)
+                let feedback = store.vocabularyFeedback
+                Image(systemName: feedback.isEmpty ? "comma" : "checkmark.circle.fill")
+                Text(feedback.isEmpty ? tr("输入逗号或按回车，术语会变成独立标签。", "Type a comma or press Return to create a term chip.") : feedback)
                 Spacer()
                 Text("\(Vocabulary.terms(store.selected?.vocabulary ?? "").count)/40")
             }.uiFont(10).foregroundStyle(.secondary)

@@ -20,10 +20,10 @@ def macho(path, kind=2, endian="<"):
 
 
 def app_fixture(directory):
-    app = Path(directory) / "LocalVerbatim.app"
-    macho(app / "Contents/MacOS/LocalVerbatim")
+    app = Path(directory) / "LucidRec.app"
+    macho(app / "Contents/MacOS/LucidRec")
     with (app / "Contents/Info.plist").open("wb") as stream:
-        plistlib.dump({"CFBundleExecutable": "LocalVerbatim"}, stream)
+        plistlib.dump({"CFBundleExecutable": "LucidRec"}, stream)
     return app
 
 
@@ -65,7 +65,7 @@ class SigningPlanTests(unittest.TestCase):
             self.assertEqual(paths[-1], app.resolve())
             self.assertIn(native.resolve(), paths)
             self.assertEqual(paths.count(python.resolve()), 1)
-            self.assertNotIn(app / "Contents/MacOS/LocalVerbatim", paths)
+            self.assertNotIn(app / "Contents/MacOS/LucidRec", paths)
             self.assertFalse(any(path.suffix == ".o" for path in paths))
             self.assertLess(paths.index(native.resolve()), paths.index(app.resolve()))
 

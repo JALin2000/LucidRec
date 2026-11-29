@@ -50,9 +50,10 @@ def audit(app, private_markers=()):
     if not app.is_dir() or app.suffix != '.app':
         return {'status': 'failed', 'problems': ['Expected an existing .app directory']}
     contents = app / 'Contents'
-    required = ['Info.plist', 'MacOS/LocalVerbatim', 'Resources/AppIcon.icns',
+    required = ['Info.plist', 'MacOS/LucidRec', 'Resources/AppIcon.icns',
                 'Resources/Support/engine/worker.py', 'Resources/Support/engine/manage_model.py',
                 'Resources/Support/engine/model-manifest.json', 'Resources/Support/engine/model-manifest-8bit.json',
+                'Resources/Support/engine/aligner-manifest-8bit.json',
                 'Resources/Support/runtime/bin/python',
                 'Resources/Support/runtime-artifacts.json', 'Resources/Legal/LICENSE',
                 'Resources/Legal/NOTICE', 'Resources/Legal/THIRD_PARTY_NOTICES.md']
@@ -64,6 +65,9 @@ def audit(app, private_markers=()):
         info = plistlib.loads((contents / 'Info.plist').read_bytes())
         if info.get('CFBundleIdentifier') != 'local.localscribe.meeting-recorder':
             problem('Contents/Info.plist', 'unexpected data-compatible bundle identifier')
+        for key in ('CFBundleExecutable', 'CFBundleName', 'CFBundleDisplayName'):
+            if info.get(key) != 'LucidRec':
+                problem('Contents/Info.plist', f'{key} must be LucidRec')
         if info.get('LSMinimumSystemVersion') != '15.0':
             problem('Contents/Info.plist', 'unexpected minimum macOS version')
     except (OSError, ValueError, plistlib.InvalidFileException):

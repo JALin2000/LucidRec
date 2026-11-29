@@ -8,19 +8,19 @@
 
 应用和一个模型合计建议预留至少 6 GB，另留下载工作文件和录音所需空间。独立安装包内含 Python 运行时，使用时不需要开发工具或账号。
 
-从 [GitHub Release](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1) 下载 v0.5.0 预览版 DMG 和 `SHA256SUMS.txt`。此包**采用临时签名，未经过 Apple 公证**。校验和可以确认文件内容一致，但不能证明 Apple 已验证发布者身份；受管理的 Mac 可能禁止运行。从源码构建请阅读[开发说明](DEVELOPMENT.zh-CN.md)。
+[GitHub v0.5.0 发布页](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1)提供旧版 LocalVerbatim 预览包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
 
 ## 安装预览版 DMG
 
-1. 从上方 Release 页面获得 DMG 和 `SHA256SUMS.txt`。
-2. 在终端检查文件，将示例路径替换为实际下载路径：
+1. 打开 DMG，将**澄录（LucidRec）**拖入**应用程序**，安装路径为 `/Applications/LucidRec.app`。若使用上方链接的 v0.5.0 预览版，请使用镜像中原名为 LocalVerbatim 的应用。
+2. 推出镜像，从应用程序中打开。
+3. 若 macOS 阻止打开预览版，请先确认它来自上述发布页或由自己构建。尝试打开后，可前往**系统设置 → 隐私与安全性 → 仍要打开**。[Apple 官方安全打开应用说明](https://support.apple.com/en-gb/102445)
+
+   如果信任澄录预览版的来源，也可在终端移除该应用的隔离属性，然后重新打开。
 
    ```sh
-   shasum -a 256 /path/to/LocalVerbatim-mac-arm64.dmg
+   xattr -dr com.apple.quarantine /Applications/LucidRec.app
    ```
-
-3. 打开 DMG，将 **LocalVerbatim／本地逐字稿** 拖入 **Applications／应用程序**。应用文件为 `LocalVerbatim.app`；推出镜像，从应用程序中启动。
-4. 若 macOS 阻止此未公证预览版，请先确认来源和校验和，再参考 [Apple 官方安全打开应用说明](https://support.apple.com/en-gb/102445)。系统支持在尝试启动后，通过“系统设置 → 隐私与安全性 → 仍要打开”处理单个应用的打开请求。安装不需要关闭 Gatekeeper 或用命令移除隔离属性。“已损坏／恶意软件”提示应调查原因，不应一律视作普通权限提示。
 
 从源码构建请阅读[开发说明](DEVELOPMENT.zh-CN.md)。开发版需要与其 runtime/engine 同目录，不能当作独立安装包直接移入 Applications。
 
@@ -28,7 +28,7 @@
 
 1. 首次向导随 macOS 的首选语言打开，中文系统显示简体中文，其他语言显示英文。在向导顶部可直接选择**跟随系统**、**简体中文**或 **English**，界面即时切换。
 2. 选择要下载或导入的 **Qwen3-ASR-1.7B** 模型。**8 GB RAM 及以下推荐 8 位版（约 2.47 GB）**，超过 8 GB 推荐 **BF16（约 4.08 GB）**。安装包按需下载模型权重。
-3. 两版分别固定 Hugging Face 版本，校验文件大小和 SHA-256。导入时请选用与所选量化版本和修订版本匹配的模型目录。
+3. 两版分别使用固定的 Hugging Face 版本，并校验下载文件。导入时请选用与所选量化版本和修订版本匹配的模型目录。
 4. 下载支持暂停和继续。校验完成前保留足够磁盘空间；网络中断后可重试，已下载的部分保留。录音和识别无需登录 Hugging Face。
 5. 模型就绪后可以离线录音与识别。默认模型目录为 `~/Library/Application Support/LocalScribe/Models/`，当前路径可在“设置 → 存储”查看。
 6. 在**设置 → 转写**可下载另一版，待录音和转写空闲后点击**使用此模型**。下载时仍使用当前模型，升级后也会沿用已安装的模型。
@@ -57,7 +57,7 @@
 
 ## 转写已有录音
 
-点击「新建会议」下方的「上传录音」，选择 MP3、M4A 或 WAV。应用会在本机保存一份副本，并使用默认语言和术语开始转写。「自动二次识别录音，保留原稿」设置同样适用于导入。导入后可按时间戳回放、记笔记、导出，或手动二次识别。
+点击「新建会议」旁的「导入」，也可从访达拖入音频或视频。拖到侧栏的文件夹可导入该文件夹，拖到窗口内其他位置则导入根目录。澄录会在本机保存提取出的 16 kHz 单声道 WAV 音频，并使用当前的默认语言和术语转写。会议以文件名命名，同一文件夹下的重名会议会自动加上编号。「自动二次识别录音，保留原稿」设置同样适用于导入。导入后可按时间戳回放、记笔记、导出，或手动二次识别。
 
 底部显示识别进程当前占用的物理内存和本机总 RAM。「预载并测试内存」可以提前加载模型，并用一段合成音频做短测。录音和转写时也会自动加载模型。
 
@@ -76,11 +76,11 @@
 
 ## 升级、备份与卸载
 
-v0.4.4 将应用从 LocalScribe 更名为 **LocalVerbatim**，中文名为**本地逐字稿**，应用文件为 `LocalVerbatim.app`。为保持升级兼容，应用标识仍为 `local.localscribe.meeting-recorder`，默认数据根目录仍为 `~/Library/Application Support/LocalScribe/`。已有自定义存储路径、会议 ID 和音频路径保持不变，请勿为了匹配新名称而重命名数据目录。用户缓存或自定义目录中的模型会直接复用。
+应用由 LocalVerbatim／LocalScribe 更名为**澄录（LucidRec）**，应用文件为 `LucidRec.app`。应用标识沿用 `local.localscribe.meeting-recorder`，默认数据根目录沿用 `~/Library/Application Support/LocalScribe/`。应用会从原有位置读取设置、自定义存储路径、会议、录音和缓存模型。
 
 部分早期私人试用版将模型放在应用包内部。若用不带权重的 DMG 替换，请保留旧应用，通过向导导入旧应用内的 `Contents/Resources/Support/models/Qwen3-ASR-1.7B-bf16` 文件夹；这会校验并复制现有模型，无需重新下载。本地制作的升级包也可直接保留原有内置权重。
 
-手动升级时，先退出旧应用、安装 LocalVerbatim，并在确认新版能打开原会议之前，将旧应用保留为 Applications 以外的备份，不要同时运行新旧版本。应用内名称跟随界面语言；Finder 和系统弹窗名称由 macOS 选择的本地化决定。
+手动升级时，先退出旧应用并安装澄录。在确认新版能打开原会议之前，将旧应用保留为「应用程序」目录以外的备份。一次只运行一个版本。应用内名称跟随界面语言，访达和系统弹窗跟随 macOS 的语言。
 
 升级前停止录音并退出，再替换 Applications 中的应用。独立安装版把用户数据放在应用之外，替换应用包会保留数据。重要升级前，备份当前录音目录、`settings.json` 和 `preferences.json`，也要包含自定义存储位置；模型可以重新下载。
 

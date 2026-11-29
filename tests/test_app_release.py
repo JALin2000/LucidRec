@@ -18,11 +18,12 @@ class AppReleaseAuditTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
-        self.app = self.root / 'LocalVerbatim.app'
+        self.app = self.root / 'LucidRec.app'
         self.contents = self.app / 'Contents'
-        names = ['MacOS/LocalVerbatim', 'Resources/AppIcon.icns',
+        names = ['MacOS/LucidRec', 'Resources/AppIcon.icns',
                  'Resources/Support/engine/worker.py', 'Resources/Support/engine/manage_model.py',
                  'Resources/Support/engine/model-manifest.json', 'Resources/Support/engine/model-manifest-8bit.json',
+                 'Resources/Support/engine/aligner-manifest-8bit.json',
                  'Resources/Support/runtime/bin/python',
                  'Resources/Support/runtime-artifacts.json', 'Resources/Legal/LICENSE',
                  'Resources/Legal/NOTICE', 'Resources/Legal/THIRD_PARTY_NOTICES.md']
@@ -32,6 +33,7 @@ class AppReleaseAuditTests(unittest.TestCase):
             target.write_bytes(b'invented fixture')
         (self.contents / 'Info.plist').write_bytes(plistlib.dumps({
             'CFBundleIdentifier': 'local.localscribe.meeting-recorder',
+            'CFBundleExecutable': 'LucidRec', 'CFBundleName': 'LucidRec', 'CFBundleDisplayName': 'LucidRec',
             'LSMinimumSystemVersion': '15.0', 'CFBundleShortVersionString': '0.0.0',
             'CFBundleVersion': '1',
         }))
@@ -53,6 +55,17 @@ class AppReleaseAuditTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         path.write_text('# Invented implementation, not downloaded weights.\n')
         self.assertEqual(checker.audit(self.app)['status'], 'passed')
+
+    def test_aligner_manifest_is_required_and_aligner_weights_are_rejected(self):
+        support = self.contents / 'Resources/Support'
+        (support / 'engine/aligner-manifest-8bit.json').unlink()
+        weights = support / 'models/Qwen3-ForcedAligner-0.6B-8bit/model.safetensors'
+        weights.parent.mkdir(parents=True)
+        weights.write_bytes(b'invented weights')
+        result = checker.audit(self.app)
+        self.assertTrue(any('aligner-manifest-8bit.json: missing required component' in p for p in result['problems']))
+        self.assertTrue(any('Qwen3-ForcedAligner-0.6B-8bit/model.safetensors: model weights' in p
+                            for p in result['problems']))
 
     def test_recording_model_and_escaping_link_are_rejected(self):
         for name in ['Resources/Support/Recordings/meeting.wav',
@@ -136,7 +149,7 @@ class AppReleaseAuditTests(unittest.TestCase):
 
     def test_private_marker_across_stream_boundary_is_redacted(self):
         marker = 'synthetic-private-identity'
-        target = self.contents / 'MacOS/LocalVerbatim'
+        target = self.contents / 'MacOS/LucidRec'
         target.write_bytes(b'x' * (1024 * 1024 - 8) + marker.encode() + b'end')
         result = checker.audit(self.app, [marker])
         self.assertEqual(result['status'], 'failed')

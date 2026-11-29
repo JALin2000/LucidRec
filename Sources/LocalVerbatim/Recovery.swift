@@ -8,7 +8,14 @@ enum RecordingRecovery {
 
     static func recover(_ meeting: Meeting) throws -> Meeting {
         var recovered = meeting
-        let chunkDirectory = MeetingFiles.chunks(in: meeting.folder)
+        let folder = meeting.folder
+        let chunkDirectory = MeetingFiles.chunks(in: folder)
+        let folderExists = FileManager.default.fileExists(atPath: folder.path)
+        if folderExists && (!MeetingFiles.isLibraryDirectory(folder) ||
+                            MeetingFiles.isSymbolicLink(MeetingFiles.working(in: folder)) ||
+                            MeetingFiles.isSymbolicLink(chunkDirectory)) {
+            throw RecoveryError.invalid("录音目录或片段目录不在录音库内。")
+        }
         // Keep order and IDs stable, while resolving paths relative to the
         // meeting's current location rather than a previous installation path.
         var seen = Set<String>()
@@ -16,14 +23,15 @@ enum RecordingRecovery {
             guard seen.insert(chunk.id).inserted else { return nil }
             let name = URL(fileURLWithPath: chunk.path).lastPathComponent
             return AudioChunk(id: chunk.id, source: chunk.source, start: chunk.start,
-                              end: chunk.end, path: MeetingFiles.chunk(name, in: meeting.folder).path)
+                              end: chunk.end, path: MeetingFiles.chunk(name, in: folder).path)
         }
+        guard folderExists else { return recovered }
         var positions = Dictionary(uniqueKeysWithValues: recovered.chunks.enumerated().map { ($0.element.id, $0.offset) })
         let completed = Set(meeting.completedIDs)
         var archiveDuration: Double?
 
         for source in meeting.audioSources {
-            let archiveURL = meeting.folder.appendingPathComponent("\(source).wav")
+            let archiveURL = folder.appendingPathComponent("\(source).wav")
             guard FileManager.default.fileExists(atPath: archiveURL.path) else { continue }
             let archive = try RecoveryWaveArchive(url: archiveURL)
             defer { archive.close() }
@@ -152,7 +160,7 @@ private final class RecoveryWaveArchive {
         do {
             let initial = try Self.readExactly(opened, count: 44)
             guard Self.hasExpectedFormat(initial) else {
-                throw RecoveryError.invalid("\(url.lastPathComponent) 不是本地逐字稿（LocalVerbatim）的 16 kHz 单声道 PCM16 WAV。")
+                throw RecoveryError.invalid("\(url.lastPathComponent) 不是澄录（LucidRec）的 16 kHz 单声道 PCM16 WAV。")
             }
             let dataBytes = UInt32(fullSampleBytes)
             if Self.u32(initial, 4) != 36 + dataBytes || Self.u32(initial, 40) != dataBytes || size != 44 + fullSampleBytes {

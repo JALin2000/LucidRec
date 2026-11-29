@@ -8,19 +8,19 @@ Use an Apple Silicon Mac with macOS 15 or later. A 16 GB machine is recommended;
 
 Allow at least 6 GB for the app and one model, with additional space for download work files and recordings. A packaged app contains its own Python runtime. No developer tools or account are needed to use that package.
 
-Download the v0.5.0 preview DMG and `SHA256SUMS.txt` from the [GitHub release](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1). It is **ad-hoc signed and not notarized by Apple**. A checksum identifies a particular file; it does not establish an Apple-verified publisher. Managed Macs may prohibit opening this preview. Use the [developer guide](DEVELOPMENT.md) to build from source instead.
+The [v0.5.0 GitHub release](https://github.com/JALin2000/LocalVerbatim/releases/tag/v0.5.0-preview.1) contains the previous LocalVerbatim preview. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
 
 ## Install the preview DMG
 
-1. Obtain the DMG and `SHA256SUMS.txt` from the release page linked above.
-2. Check the file in Terminal, substituting the path to your download:
+1. Open the DMG and drag **LucidRec** to **Applications**. The app is installed at `/Applications/LucidRec.app`. For the linked v0.5.0 preview, use the LocalVerbatim app provided in that DMG.
+2. Eject the DMG and open the app from Applications.
+3. If macOS blocks the preview, confirm that you obtained it from the linked release or built it yourself. After trying to open it, go to **System Settings → Privacy & Security → Open Anyway**. [Apple’s instructions for opening apps safely](https://support.apple.com/en-gb/102445)
+
+   For a LucidRec preview you trust, you can also clear quarantine for that app bundle in Terminal and then open it again.
 
    ```sh
-   shasum -a 256 /path/to/LocalVerbatim-mac-arm64.dmg
+   xattr -dr com.apple.quarantine /Applications/LucidRec.app
    ```
-
-3. Open the DMG and drag **LocalVerbatim** to **Applications**. Eject the DMG and start the app from Applications.
-4. If macOS blocks this unnotarized preview, first confirm its source and checksum. Consult [Apple's instructions for opening apps safely](https://support.apple.com/en-gb/102445); after an attempted launch, the supported per-app flow is **System Settings → Privacy & Security → Open Anyway**. Do not disable Gatekeeper or remove quarantine attributes as an installation step. A damaged/malware warning should be investigated, not dismissed as an expected permission prompt.
 
 To build instead, follow the [developer guide](DEVELOPMENT.md). The development app must stay alongside its runtime/engine; it is not the standalone Applications package.
 
@@ -28,7 +28,7 @@ To build instead, follow the [developer guide](DEVELOPMENT.md). The development 
 
 1. The setup guide starts in Simplified Chinese when macOS prefers Chinese and in English otherwise. Choose **Follow system**, **简体中文** or **English** at the top of the guide. The interface updates immediately.
 2. Choose a **Qwen3-ASR-1.7B** model to download or import. The guide recommends **8-bit (2.47 GB)** for Macs with **8 GB RAM or less**, and **BF16 (4.08 GB)** for Macs with more than 8 GB. The installer ships without model weights.
-3. Each download uses a fixed Hugging Face revision and verifies file sizes and SHA-256 hashes. Import accepts a folder matching the selected variant and revision.
+3. Each download uses a fixed Hugging Face revision and verifies the files. Import accepts a folder matching the selected variant and revision.
 4. The model download can be paused and resumed. Keep enough free space until verification completes. If the network fails, retry; partial files are retained. Recording/transcription do not require a Hugging Face login.
 5. After installation, recording and recognition can run offline. The default model cache is `~/Library/Application Support/LocalScribe/Models/`; Settings → Storage shows the active location.
 6. In **Settings → Transcription**, download the other variant and click **Use this model** when recording and transcription are idle. The model already in use stays selected until you switch. Upgrades keep your existing model.
@@ -57,7 +57,7 @@ Default shortcuts are Control + Option + R (start), S (stop), and L (show), all 
 
 ## Transcribe an existing recording
 
-Click **Import recording** below **New meeting**. Choose an MP3, M4A or WAV file. The app stores a local copy and runs transcription with the current language and terminology defaults. The setting **Run a second pass on recordings and keep the original transcript** also applies to imports. Imported recordings support timestamp playback, notes, export and manual second passes.
+Click **Import** next to **New meeting**, or drag audio and video files from Finder. Drop them on a sidebar folder to import there, or elsewhere in the window to import into the root. LucidRec saves the extracted audio as a 16 kHz mono WAV and transcribes it with the current language and terminology defaults. Each meeting uses the file’s name, with a numeric suffix if the title already exists in that folder. The setting **Run a second pass on recordings and keep the original transcript** also applies to imports. Imported recordings support timestamp playback, notes, export and manual second passes.
 
 The footer shows the recognition process's current physical footprint over installed RAM. **Preload & test memory** optionally loads the model and runs a short synthetic audio test. Recording and transcription load the model automatically.
 
@@ -76,11 +76,11 @@ The footer shows the recognition process's current physical footprint over insta
 
 ## Upgrade, backup and uninstall
 
-Version 0.4.4 renames the app from LocalScribe to **LocalVerbatim** (Chinese: **本地逐字稿**). The application bundle is `LocalVerbatim.app`. It deliberately retains `local.localscribe.meeting-recorder` as its bundle identifier and `~/Library/Application Support/LocalScribe/` as its default data root. Existing custom storage paths, meeting IDs and audio paths are read unchanged. Do not rename the data folder to match the new brand. Models in the user cache or a custom location are reused.
+**LucidRec** (**澄录**) replaces LocalVerbatim and LocalScribe. The application bundle is `LucidRec.app`. It uses the existing bundle identifier `local.localscribe.meeting-recorder` and data root `~/Library/Application Support/LocalScribe/`. It reads settings, custom storage paths, meetings, recordings and cached models from their existing locations.
 
 Some older private builds keep their model inside the app bundle. When replacing one with a weight-free DMG, keep the old bundle and import its `Contents/Resources/Support/models/Qwen3-ASR-1.7B-bf16` folder through the setup guide. This verifies and copies the existing model instead of downloading it again. A locally prepared upgrade can also retain the bundled weights directly.
 
-For a manual upgrade, quit the old app, install LocalVerbatim, and keep the old app as a backup outside Applications until you verify the new app opens your meetings. Do not run both versions simultaneously. The app's language setting controls the in-app name; Finder and system dialogs use macOS's chosen localization.
+For a manual upgrade, quit the old app, install LucidRec, and keep the old app as a backup outside Applications until you verify the new app opens your meetings. Use one version at a time. The interface language controls the name shown in the app. Finder and system dialogs follow macOS’s language.
 
 Stop recording and quit before replacing the app in Applications. The standalone app stores user data separately, so replacing its bundle preserves recordings/settings. Back up the active recordings directory, `settings.json` and `preferences.json` before an important upgrade; include custom storage locations. Model weights can be downloaded again.
 

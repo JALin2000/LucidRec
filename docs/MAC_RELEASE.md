@@ -1,6 +1,6 @@
 # macOS release packaging / macOS 发行打包
 
-LocalVerbatim targets Apple Silicon and macOS 15+. The scripts never install or open the app, alter existing recordings, create certificates, or change Gatekeeper settings. Keep runtime downloads, apps, installers, signing logs and test data outside the source checkout.
+LucidRec targets Apple Silicon and macOS 15+. The scripts never install or open the app, alter existing recordings, create certificates, or change Gatekeeper settings. Keep runtime downloads, apps, installers, signing logs and test data outside the source checkout.
 
 ## Preview without an Apple Developer membership / 无开发者会员的预览版
 
@@ -15,9 +15,9 @@ mkdir -p "$release_work"
 scripts/prepare_runtime.sh "$release_work/runtime-build"
 LOCALVERBATIM_BUILD_CACHE="$release_work/swift-cache" \
   scripts/package_app.sh "$release_work/runtime-build/runtime" \
-  "$release_work/LocalVerbatim.app" --download-model
-scripts/package_dmg.sh "$release_work/LocalVerbatim.app" \
-  "$release_work/LocalVerbatim-preview-not-notarized.dmg" --preview
+  "$release_work/LucidRec.app" --download-model
+scripts/package_dmg.sh "$release_work/LucidRec.app" \
+  "$release_work/LucidRec.dmg" --preview
 ```
 
 The model-download variant includes the Python/MLX runtime but no model weights. Its setup guide downloads or imports the model. Omitting `--preview` retains the private local-trial label. Local `package_dmg.sh --download-model` may strip weights from its own staging copy and then re-sign it; it never mutates the source app.
@@ -38,12 +38,12 @@ scripts/prepare_runtime.sh "$signed_work/runtime-build"
 signing_identity='Developer ID Application: Example Organization (TEAMID1234)'
 LOCALVERBATIM_BUILD_CACHE="$signed_work/swift-cache" \
   scripts/package_app.sh "$signed_work/runtime-build/runtime" \
-  "$signed_work/LocalVerbatim.app" --download-model --identity "$signing_identity"
-scripts/notarize.sh "$signed_work/LocalVerbatim.app" \
+  "$signed_work/LucidRec.app" --download-model --identity "$signing_identity"
+scripts/notarize.sh "$signed_work/LucidRec.app" \
   LocalVerbatim-notary "$signed_work/app-notary-logs"
-scripts/package_dmg.sh "$signed_work/LocalVerbatim.app" \
-  "$signed_work/LocalVerbatim.dmg" --identity "$signing_identity"
-scripts/notarize.sh "$signed_work/LocalVerbatim.dmg" \
+scripts/package_dmg.sh "$signed_work/LucidRec.app" \
+  "$signed_work/LucidRec.dmg" --identity "$signing_identity"
+scripts/notarize.sh "$signed_work/LucidRec.dmg" \
   LocalVerbatim-notary "$signed_work/dmg-notary-logs"
 ```
 
@@ -59,18 +59,18 @@ The Swift process alone records audio, so [app.plist](../scripts/entitlements/ap
 
 ```bash
 # Read-only plan; this does not validate availability of a signing identity.
-/usr/bin/python3 -I -B scripts/sign_app.py "$release_work/LocalVerbatim.app" \
+/usr/bin/python3 -I -B scripts/sign_app.py "$release_work/LucidRec.app" \
   --adhoc --dry-run
 /usr/bin/python3 -I -B tests/test_signing.py
 
 # Developer ID builds only:
-/usr/bin/python3 -I -B scripts/sign_app.py "$release_work/LocalVerbatim.app" \
+/usr/bin/python3 -I -B scripts/sign_app.py "$release_work/LucidRec.app" \
   --verify-only --require-developer-id
-xcrun stapler validate "$release_work/LocalVerbatim.app"
-xcrun stapler validate "$release_work/LocalVerbatim.dmg"
-spctl --assess --type execute --verbose=2 "$release_work/LocalVerbatim.app"
+xcrun stapler validate "$release_work/LucidRec.app"
+xcrun stapler validate "$release_work/LucidRec.dmg"
+spctl --assess --type execute --verbose=2 "$release_work/LucidRec.app"
 spctl --assess --type open --context context:primary-signature \
-  --verbose=2 "$release_work/LocalVerbatim.dmg"
+  --verbose=2 "$release_work/LucidRec.dmg"
 ```
 
 Packaging validates native imports and a small MLX operation before and after signing without starting recording, loading a model, installing, or opening the app. An optional `sign_app.py --adhoc --hardened-runtime` can exercise Hardened Runtime on a disposable test app; ad-hoc signatures have no Team ID, so Hardened Runtime can reject native imports. This does not justify disabling library validation: test it with the real Developer ID instead. Before a public release, also check the exact installer contents for private data, verify bundled license/provenance records, and test a normally downloaded, quarantined copy on a separate Mac with microphone/system audio, model setup and offline transcription. Signing/notarization success alone does not demonstrate those user flows.

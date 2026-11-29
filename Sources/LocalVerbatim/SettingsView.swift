@@ -4,194 +4,9 @@ import AppKit
 
 struct SettingsView: View {
     @ObservedObject var store: MeetingStore
-    @ObservedObject private var settings = AppSettings.shared
-    @ObservedObject private var hotkeys = HotkeyManager.shared
-    @ObservedObject private var experience = AppExperience.shared
-    @State private var category = "general"
-    private let categories: [(String, String, String, String)] = [
-        ("general", "通用", "General", "slider.horizontal.3"), ("recording", "录音", "Recording", "mic"),
-        ("transcription", "转写", "Transcription", "text.alignleft"), ("shortcuts", "快捷键", "Shortcuts", "keyboard"),
-        ("storage", "存储", "Storage", "externaldrive"), ("privacy", "隐私与通知", "Privacy & notifications", "lock.shield"),
-        ("about", "关于", "About", "info.circle")]
     var body: some View {
-        VStack(spacing: 0) {
-            HStack { Text(tr("设置", "Settings")).uiFont(20, weight: .bold); Spacer(); Button(tr("完成", "Done")) { store.showSettings = false }.keyboardShortcut(.cancelAction) }
-                .padding(22)
-            Divider()
-            HStack(spacing: 0) {
-                VStack(alignment: .leading, spacing: 5) {
-                    ForEach(categories, id: \.0) { item in
-                        Button { category = item.0 } label: {
-                            Label(tr(item.1, item.2), systemImage: item.3).uiFont(12)
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading).padding(10)
-                                .background(category == item.0 ? AppPalette.accent.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 7))
-                                .contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                    Spacer()
-                }.padding(12).frame(width: 220).background(Color(nsColor: .windowBackgroundColor))
-                Divider()
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        switch category {
-                        case "recording": recording
-                        case "transcription": transcription
-                        case "shortcuts": shortcuts
-                        case "storage": storage
-                        case "privacy": privacy
-                        case "about": about
-                        default: general
-                        }
-                        if let error = settings.error ?? experience.error { Text(userFacingError(error)).foregroundStyle(.orange).uiFont(11).textSelection(.enabled) }
-                    }.padding(25).frame(maxWidth: .infinity, alignment: .leading)
-                }.background(Color(nsColor: .textBackgroundColor))
-            }
-        }.frame(width: 830, height: 650)
-            .tint(AppPalette.accent).preferredColorScheme(settings.colorScheme)
-            .environment(\.locale, settings.locale)
-            .interfaceTypography(settings.options.interfaceTextSize)
-            .onAppear { store.diagnostics.refresh(); experience.refreshSystemPreferences() }
+        RefinedSettingsView(store: store)
     }
-    private var general: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            title("语言与外观", "Language & appearance")
-            LabeledControl(tr("界面语言", "Interface language")) {
-                Picker(tr("界面语言", "Interface language"), selection: settings.binding(\.interfaceLanguage)) {
-                    Text(tr("跟随系统", "Follow system")).tag("system")
-                    Text("简体中文").tag("zh-Hans"); Text("English").tag("en")
-                }.frame(maxWidth: 320, alignment: .leading)
-            }
-            Text(tr("只改变界面和导出标签，不翻译会议原文。", "Changes interface and export labels. Meeting content stays in its original language.")).uiFont(11).foregroundStyle(.secondary)
-            LabeledControl(tr("外观", "Appearance")) {
-                Picker(tr("外观", "Appearance"), selection: settings.binding(\.appearance)) {
-                    Text(tr("跟随系统", "Follow system")).tag("system")
-                    Text(tr("浅色", "Light")).tag("light"); Text(tr("深色", "Dark")).tag("dark")
-                }.pickerStyle(.segmented).frame(maxWidth: 420, alignment: .leading)
-            }
-            LabeledControl(tr("界面字号", "Interface text size")) {
-                Picker(tr("界面字号", "Interface text size"), selection: settings.binding(\.interfaceTextSize)) {
-                    Text(tr("小", "Small")).tag(InterfaceTextSize.small)
-                    Text(tr("标准", "Standard")).tag(InterfaceTextSize.standard)
-                    Text(tr("大", "Large")).tag(InterfaceTextSize.large)
-                }.pickerStyle(.segmented).frame(maxWidth: 360, alignment: .leading)
-            }
-            HStack { Text(tr("逐字稿字号", "Transcript text size")).fixedSize(); Slider(value: settings.binding(\.textSize), in: 12...22, step: 1); Text("\(Int(settings.options.textSize)) pt").monospacedDigit().fixedSize() }
-            Divider()
-            title("启动与窗口", "Startup & windows")
-            Toggle(tr("登录 Mac 时启动", "Launch at login"), isOn: Binding(get: { experience.launchAtLogin }, set: experience.setLaunchAtLogin))
-            Text(tr("启动应用不会自动录音。关闭窗口后，录音和转写会继续；可从菜单栏或快捷键重新打开。退出应用会先保存录音。", "Launching the app never starts recording. Closing the window keeps recording and transcription running. Reopen it from the menu bar or a shortcut. Quitting saves the recording first.")).uiFont(11).foregroundStyle(.secondary)
-            Button(tr("重新查看使用向导", "Show setup guide")) {
-                store.showSettings = false
-                store.showSetup = true
-            }
-        }
-    }
-    private var recording: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            title("输入设备", "Input device")
-            MicrophonePicker(diagnostics: store.diagnostics, disabled: store.recording || store.starting || store.diagnostics.running)
-            Toggle(tr("录音时图标显示红点", "Show a red recording indicator on app icons"), isOn: settings.binding(\.recordingBadge))
-            Text(tr("控制 Dock 和菜单栏的应用图标。关闭后图标保持不变，窗口内仍显示录音状态。", "Controls the Dock and menu bar icons. When off, icons stay unchanged; the window still shows recording status.")).uiFont(11).foregroundStyle(.secondary)
-            Toggle(tr("开始录音时播放提示音", "Play a sound when recording starts"), isOn: settings.binding(\.startSound))
-            Toggle(tr("停止录音时播放提示音", "Play a sound when recording stops"), isOn: settings.binding(\.stopSound))
-            Divider()
-            DiagnosticsPanel(diagnostics: store.diagnostics, allowed: !store.recording && !store.starting && !store.stopping && !store.migrating && !store.switchingModel)
-        }
-    }
-    private var transcription: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            title("新会议的默认设置", "Defaults for new meetings")
-            LabeledControl(tr("识别语言", "Speech language")) {
-                Picker(tr("识别语言", "Speech language"), selection: settings.binding(\.defaultLanguage)) {
-                    Text(tr("自动 · 中英混合", "Auto · English & Mandarin")).tag("")
-                    Text("English").tag("English"); Text(tr("普通话", "Mandarin")).tag("Chinese")
-                }.frame(maxWidth: 380, alignment: .leading)
-            }
-            Toggle(tr("自动二次识别录音，保留原稿", "Run a second pass on recordings and keep the original transcript"), isOn: settings.binding(\.autoRefine))
-            LabeledControl(tr("空闲后释放模型内存", "Unload the model when idle")) {
-                Picker(tr("空闲后释放模型内存", "Unload the model when idle"), selection: settings.binding(\.idleUnloadMinutes)) {
-                    Text(tr("从不", "Never")).tag(0)
-                    Text(tr("1分钟", "1 minute")).tag(1); Text(tr("5分钟", "5 minutes")).tag(5)
-                    Text(tr("15分钟", "15 minutes")).tag(15)
-                }.frame(maxWidth: 280, alignment: .leading)
-            }
-            Text(tr("术语和背景仍沿用上一场会议。上述默认设置不改动已有会议。", "Terms and background carry over from your last meeting. These defaults do not change existing meetings.")).uiFont(11).foregroundStyle(.secondary)
-            Divider(); ModelPanel(store: store)
-        }
-    }
-    private var shortcuts: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            title("全局快捷键", "Global shortcuts")
-            Toggle(tr("启用全局快捷键", "Enable global shortcuts"), isOn: Binding(get: { settings.options.shortcutsEnabled }, set: { value in
-                var options = settings.options; options.shortcutsEnabled = value; _ = hotkeys.configure(options, persist: true)
-            }))
-            shortcutRow(tr("开始录音", "Start recording"), keyPath: \.startShortcut)
-            shortcutRow(tr("停止录音", "Stop recording"), keyPath: \.stopShortcut)
-            shortcutRow(tr("显示主窗口", "Show main window"), keyPath: \.showShortcut)
-            Button(tr("恢复默认快捷键", "Restore default shortcuts")) { hotkeys.restoreDefaults() }
-            if let error = hotkeys.error { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).uiFont(11) }
-            Divider()
-            Toggle(tr("快捷键录音时隐藏 Dock 图标", "Hide the Dock icon for shortcut-started recordings"), isOn: settings.binding(\.hideDockForHotkeys))
-            Text(tr("仅当本场录音通过快捷键启动时生效。不弹出窗口，停止时也不抢焦点。菜单栏入口始终保留；“显示主窗口”会恢复 Dock 图标。界面按钮启动的录音不受影响。", "Applies only to recordings started with a shortcut. The window stays hidden and stopping does not take focus. The menu bar remains available. Show Main Window restores the Dock icon. Recordings started with the on-screen button are unaffected.")).uiFont(11).foregroundStyle(.secondary)
-            Text(tr("macOS 自己的麦克风和系统音频指示由系统管理，仍会显示。", "macOS microphone and system audio privacy indicators remain visible.")).uiFont(11).foregroundStyle(.secondary)
-        }
-    }
-    private func shortcutRow(_ label: String, keyPath: WritableKeyPath<UserOptions, Shortcut>) -> some View {
-        HStack { Text(label).fixedSize(); Spacer(); ShortcutRecorder(value: settings.options[keyPath: keyPath]) { hotkeys.change(keyPath, to: $0) }.frame(width: 185, height: 28) }
-            .disabled(!settings.options.shortcutsEnabled)
-    }
-    private var storage: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            title("录音与会议", "Recordings & meetings")
-            Text(AppPaths.recordings.path).uiFont(11, design: .monospaced).textSelection(.enabled)
-            Text(tr("可用空间：", "Available space: ") + StorageMigration.freeSpace(at: AppPaths.recordings)).uiFont(11).foregroundStyle(.secondary)
-            HStack {
-                Button(tr("更改录音库位置…", "Change library location…")) { store.chooseStorageLocation(models: false) }.disabled(!store.canMigrate)
-                Button(tr("在 Finder 中打开", "Show in Finder")) { NSWorkspace.shared.open(AppPaths.recordings) }
-            }
-            if store.libraryUnavailable { Button(tr("重新读取录音库", "Reconnect recording library")) { store.reloadLibrary() } }
-            Divider(); title("模型缓存", "Model cache")
-            Text(AppSettings.shared.modelCacheDirectory.path).uiFont(11, design: .monospaced).textSelection(.enabled)
-            Text(tr("当前模型：", "Current model: ") + AppPaths.model.path).uiFont(11).foregroundStyle(.secondary).textSelection(.enabled)
-            Button(tr("更改模型位置…", "Change model location…")) { store.chooseStorageLocation(models: true) }.disabled(!store.canMigrate || !store.modelManager.available)
-            Text(tr("迁移会复制全部文件并校验，成功后才切换位置。原文件保留，不自动删除。录音、转写或收音测试期间不能迁移。", "Migration copies and verifies every file before changing locations. Original files are retained. Finish recording, transcription or audio tests before migrating.")).uiFont(11).foregroundStyle(.secondary)
-            if store.migrating { ProgressView() }
-            if !store.migrationMessage.isEmpty { Text(userFacingError(store.migrationMessage)).uiFont(11).textSelection(.enabled) }
-        }
-    }
-    private var privacy: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            title("本地处理", "Local processing")
-            Label(tr("录音和逐字稿保存在本机", "Audio and transcripts stay on this Mac"), systemImage: "lock.shield")
-            Text(tr("仅当你选择下载模型时会连接模型托管服务。录音和识别不调用云端转写服务，也不上传会议内容。", "Only a model download connects to the model host. Recording and transcription do not use a cloud transcription service or upload meeting content.")).uiFont(11).foregroundStyle(.secondary)
-            Divider(); title("通知", "Notifications")
-            Toggle(tr("逐字稿完成时通知", "Notify when a transcript is ready"), isOn: settings.binding(\.completionNotifications))
-            Text(tr("通知只显示通用完成提示，不包含会议名称或逐字稿。", "Notifications use a generic completion message, without meeting names or transcript text.")).uiFont(11).foregroundStyle(.secondary)
-            HStack {
-                Text(experience.notificationsAllowed ? tr("系统通知已允许", "System notifications allowed") : tr("尚未允许系统通知", "System notifications not allowed")).uiFont(11)
-                if !experience.notificationsAllowed { Button(tr("允许系统通知…", "Allow system notifications…")) { experience.requestNotifications() } }
-                Button(tr("刷新", "Refresh")) { experience.refreshSystemPreferences() }
-            }
-        }
-    }
-    private var about: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack(spacing: 14) {
-                Image(nsImage: AppBrand.icon).resizable().interpolation(.high).frame(width: 60, height: 60).accessibilityHidden(true)
-                Text(AppIdentity.displayName).uiFont(30, weight: .bold)
-                Text(AppSettings.shared.isChinese ? AppIdentity.englishName : AppIdentity.chineseName).uiFont(12).foregroundStyle(.secondary)
-            }
-            Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.1") + tr(" · Mac 试用版", " · Mac preview"))
-            Text(tr("本地双路会议录音与中英文逐字稿。", "Local microphone and system-audio recording with English and Mandarin transcription."))
-            Text("Qwen3-ASR-1.7B · MLX").uiFont(11).foregroundStyle(.secondary)
-            Text(tr("识别进程的物理内存达到本机 RAM 的 90% 时停止转写，保留录音。实际能用的内存也取决于系统和其他应用。", "Transcription stops when the recognition process reaches 90% of installed RAM. Audio is retained. Available memory also depends on macOS and other apps.")).uiFont(11).foregroundStyle(.secondary)
-            Button(tr("打开本地数据目录", "Open local data folder")) { NSWorkspace.shared.open(AppPaths.dataRoot) }
-            Link(tr("在 GitHub 查看源码和发行版", "View source and releases on GitHub"), destination: URL(string: "https://github.com/JALin2000/LocalVerbatim")!)
-                .uiFont(11)
-        }
-    }
-    private func title(_ zh: String, _ en: String) -> some View { Text(tr(zh, en)).uiFont(14, weight: .semibold) }
 }
 
 struct MicrophonePicker: View {
@@ -208,7 +23,9 @@ struct MicrophonePicker: View {
                         if !settings.options.microphoneID.isEmpty && !diagnostics.devices.contains(where: { $0.id == settings.options.microphoneID }) {
                             Text(tr("已选择的设备未连接", "Selected device disconnected")).tag(settings.options.microphoneID)
                         }
-                    }.disabled(disabled)
+                    }
+                    .id(settings.popupPickerID)
+                    .disabled(disabled)
                     Button { diagnostics.refresh() } label: { Image(systemName: "arrow.clockwise") }.help(tr("刷新设备", "Refresh devices"))
                 }
             }
@@ -221,9 +38,12 @@ struct DiagnosticsPanel: View {
     @ObservedObject private var settings = AppSettings.shared
     @ObservedObject var diagnostics: AudioDiagnostics
     var allowed: Bool
+    var showsTitle = true
     var body: some View {
         VStack(alignment: .leading, spacing: 13) {
-            Text(tr("权限与双路收音自检", "Permissions & two-source audio check")).uiFont(14, weight: .semibold)
+            if showsTitle {
+                Text(tr("检查录音声音", "Check your audio")).uiFont(14, weight: .semibold)
+            }
             HStack {
                 permission(tr("麦克风权限", "Microphone permission"), allowed: diagnostics.microphonePermission == .authorized)
                 Spacer(); Button(tr("系统设置…", "System Settings…")) { diagnostics.openPermissionSettings(microphone: true) }
@@ -232,16 +52,21 @@ struct DiagnosticsPanel: View {
                 permission(tr("系统音频权限", "System audio permission"), allowed: diagnostics.screenPermission)
                 Spacer(); Button(tr("系统设置…", "System Settings…")) { diagnostics.openPermissionSettings(microphone: false) }
             }
-            Text(tr("权限开关不等于已收到声音。运行10秒测试，并说一句话；提示音会检查电脑声音。更新应用后若权限失效，请在系统设置中重新添加当前应用。", "A permission switch does not prove audio is arriving. Run a 10-second test and say a sentence; a tone checks computer audio. If an update invalidates permission, re-add the current app in System Settings.")).uiFont(11).foregroundStyle(.secondary)
+            Text(tr("先花 10 秒试录一下。说一句话，听一声提示音，确认你的声音和电脑里的声音都能正常录进去。更新应用后如果收不到声音，可在系统设置里重新勾选本应用。", "Run a quick 10-second check. Say a short sentence and let the tone play to make sure both your voice and computer audio are captured. After an app update, you may need to re-enable this app in System Settings.")).uiFont(11).foregroundStyle(.secondary)
             HStack {
                 if diagnostics.running {
                     ProgressView().controlSize(.small)
                     Text(diagnostics.secondsLeft > 0 ? "\(diagnostics.secondsLeft)s" : tr("正在准备…", "Preparing…"))
                     Button(tr("取消测试", "Cancel test")) { Task { await diagnostics.cancel() } }
-                } else { Button(tr("开始10秒收音测试", "Run 10-second audio test")) { diagnostics.start() }.buttonStyle(.borderedProminent).disabled(!allowed) }
+                } else if !showsTitle && diagnostics.microphonePassed == true && diagnostics.systemPassed == true {
+                    Button(tr("再次测试", "Test again")) { diagnostics.start() }.disabled(!allowed)
+                } else {
+                    Button(tr("开始10秒收音测试", "Run 10-second audio test")) { diagnostics.start() }
+                        .buttonStyle(.borderedProminent).tint(AppPalette.accentAction).disabled(!allowed)
+                }
                 Button(tr("刷新权限", "Refresh permissions")) { diagnostics.refresh() }
             }
-            if !diagnostics.message.isEmpty { Text(diagnostics.message).uiFont(11).textSelection(.enabled) }
+            if let message = diagnostics.message { Text(message).uiFont(11).textSelection(.enabled) }
             if let mic = diagnostics.microphonePassed, let system = diagnostics.systemPassed {
                 HStack {
                     signal(tr("麦克风", "Microphone"), passed: mic)
@@ -255,49 +80,54 @@ struct DiagnosticsPanel: View {
     }
     private func permission(_ text: String, allowed: Bool) -> some View {
         Label(text + " · " + (allowed ? tr("已允许", "Allowed") : tr("待授权", "Needs permission")), systemImage: allowed ? "checkmark.circle.fill" : "exclamationmark.circle")
-            .uiFont(12).foregroundStyle(allowed ? AppPalette.accent : .orange)
+            .uiFont(12).foregroundStyle(allowed ? AppPalette.accent : AppPalette.warning)
     }
     private func signal(_ text: String, passed: Bool) -> some View {
         Label(text + " · " + (passed ? tr("收到声音", "Audio received") : tr("未检测到声音", "No audio detected")), systemImage: passed ? "checkmark.waveform" : "waveform.slash")
-            .foregroundStyle(passed ? AppPalette.accent : .orange)
+            .foregroundStyle(passed ? AppPalette.accent : AppPalette.warning)
     }
 }
 
 struct ModelPanel: View {
+    @ObservedObject private var settings = AppSettings.shared
     @ObservedObject var store: MeetingStore
     @ObservedObject var manager: ModelManager
-    @ObservedObject var engine: TranscriptionEngine
+    let inSetup: Bool
 
-    init(store: MeetingStore) {
+    init(store: MeetingStore, inSetup: Bool = false) {
         self.store = store
         self.manager = store.modelManager
-        self.engine = store.engine
+        self.inSetup = inSetup
     }
 
     var body: some View {
         let recommended = ModelVariant.recommended()
         let ram = Double(ProcessInfo.processInfo.physicalMemory) / TranscriptionEngine.bytesPerDisplayGB
         VStack(alignment: .leading, spacing: 12) {
-            Text(tr("识别模型", "Speech model")).uiFont(14, weight: .semibold)
-            Text(String(format: tr("Qwen3-ASR 1.7B · 本机 %g GB RAM", "Qwen3-ASR 1.7B · %g GB RAM installed"), ram))
+            if !inSetup {
+                Text(tr("下载语音识别包", "Speech recognition model")).uiFont(14, weight: .semibold)
+            }
+            Text(String(format: tr("下载一次即可完全离线使用 · 本机共 %g GB 内存", "Download once for fully offline use · %g GB memory installed"), ram))
                 .uiFont(11).foregroundStyle(.secondary)
             ForEach([recommended] + ModelVariant.allCases.filter { $0 != recommended }, id: \.self) { variant in
                 modelRow(variant, recommended: variant == recommended)
             }
-            if let variant = manager.downloadingVariant {
-                VStack(alignment: .leading, spacing: 6) {
-                    ProgressView(value: manager.fraction)
-                    HStack {
-                        Text(variant.title + " · " + manager.status + " · \(Int(manager.fraction * 100))%").monospacedDigit()
-                        Spacer()
-                        Button(tr("暂停", "Pause")) { manager.pause() }
-                    }.uiFont(11)
+            Picker(tr("模型下载线路", "Download source"), selection: settings.binding(\.modelDownloadSource)) {
+                ForEach(ModelDownloadSource.allCases, id: \.self) { source in
+                    Text(source.title).tag(source)
                 }
             }
-            if let error = manager.error { Text(error).uiFont(11).foregroundStyle(.orange).textSelection(.enabled) }
-            Text(tr("可在「设置 → 转写」下载另一版，并在空闲时切换。转写时只载入当前使用的模型。",
-                    "Download the other version in Settings → Transcription and switch when idle. Only the active model is loaded."))
+            .id(settings.popupPickerID)
+            .disabled(manager.busy)
+            Text(tr("自动模式会根据网络情况在官方源和国内镜像之间切换。",
+                    "Automatic chooses between Hugging Face and the China mirror based on connectivity."))
                 .uiFont(11).foregroundStyle(.secondary)
+            if let variant = manager.downloadingVariant {
+                ModelDownloadProgress(manager: manager, title: variant.title)
+            }
+            if !manager.lastDownloadWasAligner, let error = manager.error {
+                Text(userFacingError(error)).uiFont(11).foregroundStyle(AppPalette.warning).textSelection(.enabled)
+            }
         }
     }
 
@@ -308,7 +138,7 @@ struct ModelPanel: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(variant.title + (recommended ? tr(" · 推荐", " · Recommended") : ""))
                     .uiFont(13, weight: .medium)
-                Text(variant.downloadSize + (variant == .quantized ? tr(" · 内存占用较低", " · Lower memory use") : tr(" · 较高精度", " · Higher precision")))
+                Text(variant.plainDescription + " · " + variant.downloadSize)
                     .uiFont(11).foregroundStyle(.secondary)
             }
             Spacer()
@@ -321,63 +151,451 @@ struct ModelPanel: View {
                     .disabled(!store.canSwitchModel)
                     .help(tr("空闲时可以切换模型。", "Switch models when recording and transcription are idle."))
             } else {
-                Button(tr("导入…", "Import…")) { manager.importFolder(variant) }
-                    .disabled(manager.busy || store.migrating || store.switchingModel)
-                Button(tr("下载", "Download")) { manager.start(variant) }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(manager.busy || store.migrating || store.switchingModel)
+                if recommended {
+                    Button(tr("下载", "Download")) { manager.start(variant) }
+                        .buttonStyle(.borderedProminent).tint(AppPalette.accentAction)
+                        .disabled(manager.busy || store.migrating || store.switchingModel)
+                } else {
+                    Button(tr("下载", "Download")) { manager.start(variant) }
+                        .buttonStyle(.bordered)
+                        .disabled(manager.busy || store.migrating || store.switchingModel)
+                }
             }
         }.padding(10)
-            .background(AppPalette.accent.opacity(recommended ? 0.09 : 0.04), in: RoundedRectangle(cornerRadius: 8))
+            .background(AppPalette.cardSubtle, in: RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+struct AlignerPanel: View {
+    @ObservedObject private var settings = AppSettings.shared
+    @ObservedObject private var store: MeetingStore
+    @ObservedObject private var manager: ModelManager
+    @ObservedObject private var engine: TranscriptionEngine
+    let inSetup: Bool
+
+    init(store: MeetingStore, inSetup: Bool = false) {
+        self.store = store
+        manager = store.modelManager
+        engine = store.engine
+        self.inSetup = inSetup
+    }
+
+    var body: some View {
+        let unavailable = store.migrating || store.switchingModel || manager.busy
+        VStack(alignment: .leading, spacing: 10) {
+            if !inSetup {
+                Text(tr("精准时间戳增强包（可选）", "Precise timestamps add-on (optional)"))
+                    .uiFont(14, weight: .semibold)
+                Text(tr("下载后（约 \(AlignerModel.downloadSize)），二次识别会自动对齐每句话的起止时间，长段落会按句子拆开，点哪句就能精准回放哪一句。不下载也可以正常录音和转写。",
+                        "Optional (~\(AlignerModel.downloadSize)). During the second pass, aligns exact start and end times for each sentence so long chunks split cleanly and clicking any line plays that exact sentence. Recording and transcription work without the add-on."))
+                    .uiFont(11).foregroundStyle(.secondary)
+            }
+            if manager.downloadingAligner {
+                ModelDownloadProgress(manager: manager)
+            } else if manager.alignerInstalled {
+                HStack {
+                    Label(tr("已安装", "Installed"), systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(AppPalette.accent).uiFont(12, weight: .medium)
+                    Spacer()
+                    if !inSetup {
+                        Button(tr("删除", "Remove")) { manager.removeAligner() }
+                            .disabled(unavailable || store.recording || engine.pendingCount > 0)
+                    }
+                }
+                Toggle(tr("二次识别时启用精准时间戳", "Use precise timestamps in second pass"),
+                       isOn: settings.binding(\.useForcedAligner))
+            } else {
+                Button(tr("下载", "Download")) { manager.startAligner() }
+                    .buttonStyle(.borderedProminent).tint(AppPalette.accentAction).disabled(unavailable)
+                if manager.lastDownloadWasAligner && manager.phase == "paused" {
+                    Text(manager.status).uiFont(11).foregroundStyle(.secondary)
+                }
+            }
+            if manager.lastDownloadWasAligner, let error = manager.error {
+                Text(userFacingError(error)).uiFont(11).foregroundStyle(AppPalette.warning).textSelection(.enabled)
+            }
+        }
+    }
+}
+
+private struct ModelDownloadProgress: View {
+    @Environment(\.locale) private var locale
+    @ObservedObject var manager: ModelManager
+    var title: String? = nil
+
+    var body: some View {
+        let _ = locale
+        VStack(alignment: .leading, spacing: 6) {
+            ProgressView(value: manager.fraction)
+            HStack {
+                let percent = "\(Int(manager.fraction * 100))%"
+                Text([title, manager.status, manager.downloadHost, percent].compactMap { $0 }.joined(separator: " · "))
+                    .monospacedDigit()
+                Spacer()
+                Button(tr("暂停", "Pause")) { manager.pause() }
+            }.uiFont(11)
+        }
+    }
+}
+
+struct IdleMemoryUnloadControl: View {
+    @ObservedObject private var settings = AppSettings.shared
+
+    var body: some View {
+        let title = tr("空闲多久后自动释放电脑内存", "Free up memory when idle")
+        LabeledControl(title) {
+            Picker(title, selection: settings.binding(\.idleUnloadMinutes)) {
+                Text(tr("从不", "Never")).tag(0)
+                Text(tr("1分钟", "1 minute")).tag(1)
+                Text(tr("5分钟", "5 minutes")).tag(5)
+                Text(tr("15分钟", "15 minutes")).tag(15)
+            }
+            .id(settings.popupPickerID)
+            .frame(maxWidth: 280, alignment: .leading)
+        }
+    }
+}
+
+struct MemoryLimitControl: View {
+    @ObservedObject private var settings = AppSettings.shared
+    let variant: ModelVariant
+
+    var body: some View {
+        let title = tr("电脑内存使用上限", "Memory safety limit")
+        let percent = settings.options.memoryLimitPercent
+        let totalGB = Double(TranscriptionEngine.installedRAM) / TranscriptionEngine.bytesPerDisplayGB
+        let limitGB = Double(TranscriptionEngine.memoryLimitBytes(percent: percent)) / TranscriptionEngine.bytesPerDisplayGB
+        let limit = String(format: "%.1f", limitGB)
+        let total = String(format: "%g", totalGB)
+        let needGB = variant == .bf16 ? 6 : 4
+        let slider = Binding<Double>(
+            get: { Double(settings.options.memoryLimitPercent) },
+            set: { value in settings.update { $0.memoryLimitPercent = Int(value.rounded()) } }
+        )
+
+        VStack(alignment: .leading, spacing: 9) {
+            Text(title).uiFont(14, weight: .semibold)
+            Text(tr("最多使用 \(percent)%（约 \(limit) GB / 共 \(total) GB）", "Up to \(percent)% (~\(limit) GB of \(total) GB)"))
+                .uiFont(12, weight: .medium).monospacedDigit()
+            HStack(spacing: 10) {
+                Text(tr("更省内存", "Save memory"))
+                Slider(value: slider, in: 50...95, step: 5) { Text(title) }
+                    .labelsHidden().accessibilityValue("\(percent)%")
+                Text(tr("速度更快", "Faster"))
+            }.uiFont(11).foregroundStyle(.secondary)
+            Text(tr("默认 75%，兼顾电脑流畅与转写速度。达到上限时仅自动暂停文字转写，当前录音仍会继续完整保存。调高上限可让二次识别同时处理多段录音。",
+                    "The 75% default balances system responsiveness and transcription speed. At the limit, transcription pauses automatically while the current recording continues saving in full. A higher limit can let the second pass process more clips in parallel."))
+                .uiFont(11).foregroundStyle(.secondary)
+            if limitGB < Double(needGB) {
+                Label(tr("当前上限约 \(limit) GB，所选语音包通常需要约 \(needGB) GB，建议适当调高或改用轻量版。",
+                         "The current limit (~\(limit) GB) is tight for this speech model (typically ~\(needGB) GB). Consider raising the limit or switching to the Lightweight version."),
+                      systemImage: "info.circle")
+                    .uiFont(11)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(AppPalette.warning.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
     }
 }
 
 struct SetupView: View {
     @ObservedObject var store: MeetingStore
     @ObservedObject private var settings = AppSettings.shared
-    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var manager: ModelManager
+    @ObservedObject private var diagnostics: AudioDiagnostics
+    @State private var step = Step.language
+
+    init(store: MeetingStore) {
+        self.store = store
+        manager = store.modelManager
+        diagnostics = store.diagnostics
+    }
+
+    private enum Step: Int, CaseIterable {
+        case language, speechModel, timestamps, audioCheck
+
+        var label: String {
+            switch self {
+            case .language: return tr("语言", "Languages")
+            case .speechModel: return tr("语音包", "Speech model")
+            case .timestamps: return tr("时间戳", "Timestamps")
+            case .audioCheck: return tr("收音测试", "Audio check")
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack { Image(nsImage: AppBrand.icon).resizable().interpolation(.high).frame(width: 32, height: 32).accessibilityHidden(true); Text(tr("准备使用本地逐字稿", "Set up LocalVerbatim")).uiFont(20, weight: .bold); Spacer() }.padding(24)
+            header
             Divider()
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(tr("界面语言", "Interface language")).uiFont(14, weight: .semibold)
-                        Picker(tr("界面语言", "Interface language"), selection: settings.binding(\.interfaceLanguage)) {
-                            Text(tr("跟随系统", "Follow system")).tag("system")
-                            Text("简体中文").tag("zh-Hans")
-                            Text("English").tag("en")
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 360, alignment: .leading)
-                        if settings.options.interfaceLanguage == "system" {
-                            Text(tr("此 Mac 的默认界面语言为简体中文。", "English is the default interface language for this Mac."))
-                                .uiFont(11).foregroundStyle(.secondary)
-                        }
-                    }
-                    Divider()
-                    ModelPanel(store: store)
-                    Divider()
-                    MicrophonePicker(diagnostics: store.diagnostics, disabled: store.diagnostics.running)
-                    DiagnosticsPanel(diagnostics: store.diagnostics, allowed: store.canStart)
-                    Text(tr("录音和逐字稿只保存在本机。术语可用逗号分隔，确认后会显示为独立标签。", "Recordings and transcripts stay on this Mac. Separate terms with commas to turn them into individual chips.")).uiFont(11).foregroundStyle(.secondary)
-                }.padding(24)
+                VStack(alignment: .leading, spacing: 14) {
+                    page
+                }
+                .padding(.horizontal, 28).padding(.vertical, 22)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .id(step)
             Divider()
-            HStack {
-                Text(tr("以后也可在设置中运行自检。", "You can run this check again in Settings.")).uiFont(11).foregroundStyle(.secondary)
-                Spacer()
-                Button(tr("完成，进入会议", "Done, open meetings")) {
-                    if settings.update({ $0.onboardingComplete = true }) { dismiss() }
-                }.buttonStyle(.borderedProminent).disabled(store.diagnostics.running)
-            }.padding(20)
-            if let error = settings.error {
-                Text(userFacingError(error)).uiFont(11).foregroundStyle(.orange).padding(.horizontal, 20).padding(.bottom, 12)
+            footer
+        }
+        .frame(width: 620, height: 540)
+        .background(AppPalette.canvas)
+        .tint(AppPalette.accent)
+        .interfaceTypography(settings.options.interfaceTextSize)
+        .interactiveDismissDisabled(manager.busy || diagnostics.running)
+        .onAppear {
+            step = .language
+            diagnostics.refresh()
+            manager.refresh()
+        }
+    }
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            HStack(spacing: 10) {
+                Image(nsImage: AppBrand.icon).resizable().interpolation(.high)
+                    .frame(width: 36, height: 36).accessibilityHidden(true)
+                Text(tr("准备使用澄录", "Set up LucidRec")).uiFont(20, weight: .bold)
             }
-        }.frame(width: 700, height: 710).tint(AppPalette.accent).preferredColorScheme(settings.colorScheme)
-            .environment(\.locale, settings.locale).interfaceTypography(settings.options.interfaceTextSize)
-            .onAppear { store.diagnostics.refresh(); store.modelManager.refresh() }
+            HStack(spacing: 10) {
+                ForEach(Step.allCases, id: \.self) { item in
+                    let current = item == step
+                    let completed = item.rawValue < step.rawValue
+                    HStack(spacing: 6) {
+                        Group {
+                            if completed {
+                                Image(systemName: "checkmark").accessibilityHidden(true)
+                            } else {
+                                Text("\(item.rawValue + 1)").monospacedDigit().accessibilityHidden(true)
+                            }
+                        }
+                        .uiFont(10, weight: .semibold)
+                        .frame(width: 21, height: 21)
+                        .foregroundStyle(current ? .white : completed ? AppPalette.accent : Color.secondary)
+                        .background(current ? AppPalette.accentAction : completed ? AppPalette.accentSoft : AppPalette.cardSubtle, in: Circle())
+                        Text(item.label).uiFont(11, weight: current ? .semibold : .regular).fixedSize()
+                    }
+                    .foregroundStyle(current || completed ? Color.primary : .secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel(item.label)
+                    .accessibilityAddTraits(current ? .isSelected : [])
+                    .accessibilityValue(completed ? tr("已完成", "Completed") : current ? tr("当前步骤", "Current step") : "")
+                }
+            }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 18)
+        .background(AppPalette.card)
+    }
+
+    @ViewBuilder
+    private var page: some View {
+        switch step {
+        case .language:
+            heading(tr("界面语言", "Interface language"))
+            Picker(tr("界面语言", "Interface language"), selection: settings.binding(\.interfaceLanguage)) {
+                Text(tr("跟随系统", "Follow system")).tag("system")
+                Text("简体中文").tag("zh-Hans")
+                Text("English").tag("en")
+            }
+            .labelsHidden().pickerStyle(.segmented).tint(AppPalette.accentAction).frame(maxWidth: 360)
+            Text(tr("跟随系统会使用此 Mac 的首选界面语言。", "Follow system uses this Mac’s preferred interface language."))
+                .uiFont(11).foregroundStyle(.secondary)
+            DefaultSpeechLanguageControl(language: Binding(
+                get: { settings.options.defaultLanguage },
+                set: { value in
+                    let original = settings.options.defaultLanguage
+                    let updateInitialDraft = !settings.options.onboardingComplete &&
+                        store.selected?.status == "draft" && store.selected?.language == original
+                    if settings.update({ $0.defaultLanguage = value }), updateInitialDraft {
+                        store.updateLanguage(value)
+                    }
+                }
+            ))
+            .padding(.top, 8)
+        case .speechModel:
+            heading(tr("下载语音识别包", "Download a speech model"))
+            ModelPanel(store: store, inSetup: true)
+        case .timestamps:
+            heading(tr("精准时间戳增强包（可选）", "Precise timestamps · Optional"))
+            Text("Qwen3-ForcedAligner-0.6B-8bit · \(AlignerModel.downloadSize)")
+                .uiFont(11).foregroundStyle(.secondary)
+            Text(tr("安装后，二次识别会精准对齐每句话的起止时间，长段落按句拆开，点哪句就能只回放那一句。跳过也能正常录音转写，以后可以在「设置 → 转写」里补装。",
+                    "During the second pass, the add-on splits long passages into sentences and finds their exact start and end times so you can play a single sentence. Recording and transcription work either way. You can install it later in Settings → Transcription."))
+                .uiFont(13).foregroundStyle(.secondary)
+            AlignerPanel(store: store, inSetup: true)
+        case .audioCheck:
+            heading(tr("权限与 10 秒收音测试", "Permissions & audio check"))
+            MicrophonePicker(diagnostics: diagnostics, disabled: store.recording || store.starting || diagnostics.running)
+            Divider()
+            DiagnosticsPanel(diagnostics: diagnostics, allowed: store.canStart, showsTitle: false)
+        }
+    }
+
+    private var canGoBack: Bool {
+        switch step {
+        case .language: return false
+        case .speechModel: return !manager.busy
+        case .timestamps: return !manager.downloadingAligner
+        case .audioCheck: return !diagnostics.running
+        }
+    }
+
+    private var audioPassed: Bool { diagnostics.microphonePassed == true && diagnostics.systemPassed == true }
+
+    private var footer: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if let error = settings.error {
+                Text(userFacingError(error)).uiFont(11).foregroundStyle(AppPalette.warning)
+            }
+            HStack(spacing: 10) {
+                if step != .language {
+                    Button(tr("上一步", "Back")) {
+                        if let previous = Step(rawValue: step.rawValue - 1) { step = previous }
+                    }
+                    .disabled(!canGoBack)
+                }
+                Spacer(minLength: 8)
+                switch step {
+                case .language:
+                    continueButton(tr("下一步", "Continue"))
+                case .speechModel:
+                    let ready = manager.available && !manager.busy
+                    if !ready {
+                        Text(!manager.busy && !manager.installed.isEmpty
+                             ? tr("请选择已下载的语音识别包后再继续", "Select an installed speech model to continue")
+                             : tr("请先下载语音识别包后再继续", "Download a speech model to continue"))
+                            .uiFont(11).foregroundStyle(.secondary)
+                    }
+                    continueButton(tr("下一步", "Continue")).disabled(!ready)
+                case .timestamps:
+                    continueButton(manager.alignerInstalled || manager.downloadingAligner
+                                   ? tr("下一步", "Continue") : tr("先跳过，下一步", "Skip for now"))
+                        .disabled(manager.downloadingAligner)
+                case .audioCheck:
+                    if !audioPassed {
+                        Button(tr("稍后再测，先进入", "Skip test for now"), action: finish)
+                            .disabled(diagnostics.running)
+                    }
+                    Button(tr("完成，进入会议", "Done, open meetings"), action: finish)
+                        .buttonStyle(.borderedProminent).tint(AppPalette.accentAction)
+                        .disabled(diagnostics.running || !audioPassed)
+                }
+            }
+        }
+        .padding(.horizontal, 28).padding(.vertical, 14)
+        .background(AppPalette.card)
+    }
+
+    private func heading(_ title: String) -> some View {
+        Text(title).uiFont(17, weight: .semibold).accessibilityAddTraits(.isHeader)
+    }
+
+    private func continueButton(_ label: String) -> some View {
+        Button(label) {
+            if let next = Step(rawValue: step.rawValue + 1) { step = next }
+        }
+        .buttonStyle(.borderedProminent).tint(AppPalette.accentAction)
+        .keyboardShortcut(.defaultAction)
+    }
+
+    private func finish() {
+        if settings.update({ $0.onboardingComplete = true }) { store.showSetup = false }
+    }
+}
+
+struct SpeechLanguageSelector: View {
+    @Environment(\.locale) private var locale
+    @Binding var language: String
+    var inline = false
+    @State private var showingChoices = false
+
+    var body: some View {
+        let _ = locale
+        if inline {
+            VStack(alignment: .leading, spacing: 7) {
+                HStack(spacing: 6) {
+                    languageOption(nil)
+                    ForEach(SpeechLanguage.allCases) { languageOption($0) }
+                }
+                helper
+            }
+        } else {
+            Button { showingChoices.toggle() } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "globe").foregroundStyle(AppPalette.accent).accessibilityHidden(true)
+                    Text(SpeechLanguage.summary(for: language))
+                    Image(systemName: "chevron.up.chevron.down").uiFont(8, weight: .semibold)
+                        .foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(RefinedCapsuleButtonStyle(fill: AppPalette.card, foreground: .primary,
+                                                  hoverFill: AppPalette.cardSubtle, border: AppPalette.hairline,
+                                                  horizontal: 10, vertical: 5))
+            .accessibilityLabel(tr("识别语言", "Speech language"))
+            .accessibilityValue(SpeechLanguage.summary(for: language))
+            .fixedSize()
+            .popover(isPresented: $showingChoices, arrowEdge: .bottom) {
+                VStack(alignment: .leading, spacing: 7) {
+                    languageOption(nil)
+                    ForEach(SpeechLanguage.allCases) { languageOption($0) }
+                    helper.padding(.top, 3)
+                }
+                .padding(14).frame(width: 310, alignment: .leading)
+            }
+        }
+    }
+
+    private var helper: some View {
+        Text(tr("单选一种语言会锁定识别语种；多选或选「自动」时自动识别中英粤混合发言。",
+                "One language locks recognition to that language. Multiple selections or Auto detect mixed Mandarin, English, and Cantonese speech."))
+            .uiFont(11).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func languageOption(_ option: SpeechLanguage?) -> some View {
+        let selection = SpeechLanguage.selected(from: language)
+        let chosen = option.map { selection.contains($0) } ?? selection.isEmpty
+        let title = option?.label ?? tr("自动", "Auto")
+        let binding = Binding(get: { chosen }, set: { _ in
+            guard let option else { language = ""; return }
+            var updated = SpeechLanguage.selected(from: language)
+            if !updated.insert(option).inserted { updated.remove(option) }
+            language = SpeechLanguage.encode(updated)
+        })
+        return Toggle(title, isOn: binding)
+            .toggleStyle(.checkbox).tint(AppPalette.accentAction)
+            .uiFont(12).fixedSize()
+            .padding(.horizontal, inline ? 9 : 2).padding(.vertical, inline ? 5 : 2)
+            .background(inline ? (chosen ? AppPalette.accentSoft : AppPalette.cardSubtle) : .clear, in: Capsule())
+    }
+}
+
+struct DefaultSpeechLanguageControl: View {
+    @Environment(\.locale) private var locale
+    @Binding var language: String
+
+    var body: some View {
+        let _ = locale
+        VStack(alignment: .leading, spacing: 7) {
+            Text(tr("默认识别语言", "Default speech language")).uiFont(14, weight: .semibold)
+                .accessibilityAddTraits(.isHeader)
+            SpeechLanguageSelector(language: $language, inline: true)
+        }
+    }
+}
+
+struct ReduceFillersControl: View {
+    @Environment(\.locale) private var locale
+    @Binding var isOn: Bool
+
+    var body: some View {
+        let _ = locale
+        VStack(alignment: .leading, spacing: 5) {
+            Toggle(tr("精简语气词和重复", "Reduce fillers and spoken repeats"), isOn: $isOn)
+            Text(tr("阅读和导出时自动隐藏纯语气词段落并合并明显口头重复，不会修改保存的模型原稿。",
+                    "Reading and export hide filler-only passages and merge obvious spoken repeats. The saved model transcript stays intact."))
+                .uiFont(11).foregroundStyle(.secondary)
+        }
     }
 }

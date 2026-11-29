@@ -29,7 +29,13 @@ enum MeetingFiles {
         transcripts(in: folder).appendingPathComponent("\(refined ? "refined" : "original").\(format)")
     }
     static func save(_ meeting: Meeting, in folder: URL? = nil) throws {
-        let target = readableMetadata(in: folder ?? meeting.folder)
+        let folder = folder ?? meeting.folder
+        guard isLibraryDirectory(folder.deletingLastPathComponent(), allowRoot: true),
+              !isSymbolicLink(folder), !isSymbolicLink(working(in: folder)) else {
+            throw failure("Meeting folder must be inside the recording library.")
+        }
+        let target = readableMetadata(in: folder)
+        guard !isSymbolicLink(target) else { throw failure("Meeting metadata is a symbolic link.") }
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(meeting).write(to: target, options: .atomic)
@@ -58,6 +64,53 @@ enum MeetingFiles {
         }
         return result.isEmpty ? "Meeting" : result
     }
+    static func safeFolderName(_ text: String) -> String {
+        let forbidden = CharacterSet(charactersIn: "/\\:?*\"<>|").union(.controlCharacters)
+        let cleaned = text.precomposedStringWithCanonicalMapping.unicodeScalars.filter { !forbidden.contains($0) }
+        let name = String(String.UnicodeScalarView(cleaned)).trimmingCharacters(in: .whitespacesAndNewlines)
+        var result = ""
+        var remainingBytes = 80
+        for character in name.drop(while: { $0 == "." || $0.isWhitespace }) {
+            remainingBytes -= String(character).utf8.count
+            guard remainingBytes >= 0 else { break }
+            result.append(character)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    static func safeRelativeFolderPath(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix(".") && !$0.contains("\\") && !$0.contains("\0") }) else {
+            return nil
+        }
+        return parts.joined(separator: "/")
+    }
+    static func relativeFolderPath(_ url: URL) -> String? {
+        let root = AppPaths.recordings.standardizedFileURL.path
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(root + "/") else { return nil }
+        return safeRelativeFolderPath(String(path.dropFirst(root.count + 1)))
+    }
+    static func isLibraryDirectory(_ url: URL, allowRoot: Bool = false) -> Bool {
+        let root = AppPaths.recordings.standardizedFileURL
+        if url.standardizedFileURL.path == root.path {
+            return allowRoot && (try? root.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+        }
+        guard let relative = relativeFolderPath(url) else { return false }
+        var directory = root
+        for component in relative.split(separator: "/") {
+            directory.appendPathComponent(String(component), isDirectory: true)
+            guard let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]),
+                  values.isDirectory == true, values.isSymbolicLink != true else { return false }
+        }
+        return true
+    }
+    static func isMeetingDirectory(_ url: URL) -> Bool {
+        exists(metadata(in: url)) || exists(url.appendingPathComponent("meeting.json"))
+    }
+    static func isSymbolicLink(_ url: URL) -> Bool {
+        (try? url.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == true
+    }
     static func safeIdentifier(_ text: String) -> String {
         let value = text.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
         return value.isEmpty ? "unknown" : String(value.prefix(80))
@@ -69,7 +122,7 @@ enum MeetingFiles {
     }
     static func assignNewFolder(_ meeting: inout Meeting) {
         let short = directoryName(for: meeting)
-        meeting.directoryName = exists(AppPaths.recordings.appendingPathComponent(short)) ? directoryName(for: meeting, fullID: true) : short
+        meeting.directoryName = exists(meeting.parentFolder.appendingPathComponent(short)) ? directoryName(for: meeting, fullID: true) : short
     }
     static func rebase(_ meeting: inout Meeting) {
         let folder = meeting.folder
@@ -97,13 +150,14 @@ enum MeetingFiles {
     static func organize(_ meeting: inout Meeting) throws {
         let fm = FileManager.default
         let source = meeting.folder.standardizedFileURL
-        guard source.deletingLastPathComponent() == AppPaths.recordings.standardizedFileURL,
-              (try source.resourceValues(forKeys: [.isSymbolicLinkKey])).isSymbolicLink != true else {
+        guard isLibraryDirectory(source), !isSymbolicLink(working(in: source)) else {
             throw failure("Meeting folder must be a real directory inside the recording library.")
         }
-        var destination = AppPaths.recordings.appendingPathComponent(directoryName(for: meeting), isDirectory: true)
+        let parent = source.deletingLastPathComponent()
+        meeting.folderPath = relativeFolderPath(parent)
+        var destination = parent.appendingPathComponent(directoryName(for: meeting), isDirectory: true)
         if source != destination.standardizedFileURL && exists(destination) {
-            destination = AppPaths.recordings.appendingPathComponent(directoryName(for: meeting, fullID: true), isDirectory: true)
+            destination = parent.appendingPathComponent(directoryName(for: meeting, fullID: true), isDirectory: true)
         }
         if source != destination.standardizedFileURL {
             guard !exists(destination) else { throw failure("A meeting folder with this name already exists. No files were overwritten.") }
@@ -113,6 +167,9 @@ enum MeetingFiles {
         // Update the caller even if a later non-overwriting move fails.
         defer { rebase(&meeting) }
         let folder = meeting.folder
+        guard [results(in: folder), transcripts(in: folder), chunks(in: folder)].allSatisfy({ !isSymbolicLink($0) }) else {
+            throw failure("Meeting files must stay inside the meeting folder.")
+        }
         try fm.createDirectory(at: working(in: folder), withIntermediateDirectories: true)
         try fm.createDirectory(at: results(in: folder), withIntermediateDirectories: true)
         try fm.createDirectory(at: transcripts(in: folder), withIntermediateDirectories: true)
