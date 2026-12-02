@@ -109,8 +109,7 @@ struct RefinedSettingsView: View {
                         Text(tr("跟随系统", "Follow system")).tag("system")
                         Text("简体中文").tag("zh-Hans"); Text("English").tag("en")
                     }
-                    .id(settings.popupPickerID)
-                    .frame(maxWidth: 320, alignment: .leading)
+                    .pickerStyle(.segmented).tint(AppPalette.accentAction).frame(maxWidth: 420, alignment: .leading)
                 }
                 Text(tr("只改变界面和导出标签，不翻译会议原文。", "Changes interface and export labels. Meeting content stays in its original language.")).uiFont(11).foregroundStyle(.secondary)
                 LabeledControl(tr("外观", "Appearance")) {
@@ -142,6 +141,16 @@ struct RefinedSettingsView: View {
     private var recording: some View {
         VStack(alignment: .leading, spacing: 12) {
             SettingsCard(title: tr("输入设备", "Input device")) {
+                LabeledControl(tr("录音来源", "Recording sources")) {
+                    Picker(tr("录音来源", "Recording sources"), selection: settings.binding(\.captureSources)) {
+                        ForEach(CaptureSourceMode.allCases, id: \.self) { mode in
+                            Text(mode.label).tag(mode)
+                        }
+                    }
+                    .id(settings.options.interfaceLanguage)
+                    .pickerStyle(.segmented).tint(AppPalette.accentAction)
+                    .disabled(store.recording || store.starting || store.diagnostics.running)
+                }
                 MicrophonePicker(diagnostics: store.diagnostics, disabled: store.recording || store.starting || store.diagnostics.running)
                 Toggle(tr("录音时图标显示红点", "Show a red recording indicator on app icons"), isOn: settings.binding(\.recordingBadge))
                 Text(tr("控制 Dock 和菜单栏的应用图标。关闭后图标保持不变，窗口内仍显示录音状态。", "Controls the Dock and menu bar icons. When off, icons stay unchanged; the window still shows recording status.")).uiFont(11).foregroundStyle(.secondary)
@@ -257,7 +266,7 @@ struct RefinedSettingsView: View {
                     Text(AppIdentity.displayName).uiFont(30, weight: .bold)
                     Text(AppSettings.shared.isChinese ? AppIdentity.englishName : AppIdentity.chineseName).uiFont(12).foregroundStyle(.secondary)
                 }
-                Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.6.0") + tr(" · Mac 试用版", " · Mac preview"))
+                Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.6.1") + tr(" · Mac 试用版", " · Mac preview"))
                 Text(tr("本地双路会议录音，支持普通话、英语和粤语转写。", "Local microphone and system-audio recording with Mandarin, English, and Cantonese transcription."))
                 Text("Qwen3-ASR-1.7B · MLX").uiFont(11).foregroundStyle(.secondary)
                 Text(memorySafetyDescription(percent: settings.options.memoryLimitPercent)).uiFont(11).foregroundStyle(.secondary)

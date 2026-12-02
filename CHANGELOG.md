@@ -9,6 +9,14 @@ Version 0.4.7 is the first public source snapshot; 0.4.8 adds the first unnotari
 - Disable Hugging Face telemetry and implicit token use in the command-line model installer as well as the app.
 - Correct the SwiftPM macOS deployment declaration for Swift tools 5.10.
 
+## 0.6.1
+
+- Add **same-meeting pause and resume**: stop a meeting and click **Resume recording** later (including after relaunching the app) to append audio and transcript segments seamlessly onto the same meeting, with synchronized silence padding across source switches, multi-take crash recovery (`takeBoundaries`), cumulative playback/export, automatic archiving of earlier second passes, and separate **Resume current meeting** / **New recording** menu bar controls.
+- Add selectable **recording sources** (**Both**, **Mic only**, **System only**) in the meeting card and **Settings → Recording**: mic-only mode uses `AVCaptureSession` without requiring Screen & System Audio Recording permission, and system-only mode captures computer audio without microphone permission.
+- Convert the transcript version selector into a floating popover so opening it never shifts the transcript list downward.
+- Fix **Settings → General → Interface language** disappearing when toggling Light/Dark appearance by switching it to a segmented control and flushing AppKit view updates after appearance transitions.
+- Fix live English/Chinese updates on the recording-source segmented pickers and the built-in **Last meeting** (`上次会议`) term template name.
+
 ## 0.6.0 — LucidRec (澄录)
 
 - Rename the app and packaged bundle to **LucidRec** (**澄录**) with a refreshed neutral-gray and blue UI and matching original icon, while preserving the existing bundle identifier, local data directory, recordings, models, and settings.

@@ -8,7 +8,7 @@
 
 `Apple Silicon` · `macOS 15+` · `Qwen3-ASR-1.7B (MLX)` · `Apache-2.0`
 
-**[Download v0.6.0 DMG](https://github.com/JALin2000/LucidRec/releases/download/v0.6.0/LucidRec-0.6.0-mac-arm64.dmg)** (~115 MB) · [Release Notes](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) · [简体中文](README.zh-CN.md)
+**[Download v0.6.1 DMG](https://github.com/JALin2000/LucidRec/releases/download/v0.6.1/LucidRec-0.6.1-mac-arm64.dmg)** (~115 MB) · [Release Notes](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1) · [简体中文](README.zh-CN.md)
 
 </div>
 
@@ -28,8 +28,9 @@ LucidRec records your microphone and computer audio into separate local tracks, 
 
 ## Highlights
 
-- **Dual-Track Recording & Media Import**
-  - Captures your microphone (`Me`) and computer audio (`Participants`) into separate WAV tracks with no meeting bot.
+- **Flexible Recording, Same-Meeting Resume & Media Import**
+  - Capture **Both** (microphone + computer audio in separate WAV tracks), **Mic only**, or **System only** with no meeting bot.
+  - Stop and **Resume recording** in the same meeting anytime (even after relaunching) to append audio and transcript seamlessly onto one combined timeline.
   - Import existing **audio or video** files (`mp4`, `mov`, `m4v`, `mp3`, `m4a`, `wav`, `aac`, `flac`, `aiff`, `caf`) via the **Import** button or by **dragging and dropping** directly onto the window or any folder—audio is stripped automatically without duplicating large video files.
 - **100% On-Device Multilingual AI (`Qwen3-ASR-1.7B` via MLX)**
   - Supports **Mandarin, English, Cantonese, and mixed-language** conversations (auto-detect or lock to a specific language).

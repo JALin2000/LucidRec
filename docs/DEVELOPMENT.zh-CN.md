@@ -17,7 +17,7 @@ git clone https://github.com/JALin2000/LucidRec.git
 cd LucidRec
 ```
 
-以下命令均在此目录执行，其中包含 `Package.swift` 和 `setup.command`。v0.6.0 提供明确标注未经公证的预览安装包，见[安装说明](INSTALL.zh-CN.md)。提交修改前请阅读[参与贡献](../CONTRIBUTING.md)。
+以下命令均在此目录执行，其中包含 `Package.swift` 和 `setup.command`。v0.6.1 提供明确标注未经公证的预览安装包，见[安装说明](INSTALL.zh-CN.md)。提交修改前请阅读[参与贡献](../CONTRIBUTING.md)。
 
 ## 开发版应用
 

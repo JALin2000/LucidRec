@@ -18,6 +18,7 @@ import SwiftUI
         precondition(settings.options.modelDownloadSource == .auto && settings.options.useForcedAligner)
         precondition(settings.options.memoryLimitPercent == 75, "Legacy settings should use the default limit")
         precondition(settings.options.reduceFillers && settings.options.defaultLanguage.isEmpty)
+        try checkCaptureSourcePreferences(settings)
         for (raw, selection): (String, Set<SpeechLanguage>) in [
             ("", []), ("Chinese", [.mandarin]), ("English", [.english]), ("Cantonese", [.cantonese]),
             ("Chinese,Cantonese", [.mandarin, .cantonese]), (" Cantonese ,English,English ", [.english, .cantonese])
@@ -217,6 +218,37 @@ import SwiftUI
         do { _ = try await pending.value; fatalError("Cancellation was ignored") } catch is CancellationError {} catch { fatalError("Unexpected error") }
         try await Task.sleep(nanoseconds: 300_000_000) // Late callbacks must not double-resume.
         print("PASS: blank notes canvas, window appearance, settings migration, language and branding, sidebar metadata, drop routing and suppression, atomic persistence, vocabulary, verified storage copy, original retention, and timeout/cancellation")
+    }
+
+    private static func checkCaptureSourcePreferences(_ settings: AppSettings) throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        precondition(settings.options.captureSources == .both, "Legacy settings should record both sources")
+        let unknown = try decoder.decode(UserOptions.self, from: Data(#"{"captureSources":"unknown"}"#.utf8))
+        precondition(unknown.captureSources == .both)
+
+        let legacyMeeting = try decoder.decode(Meeting.self, from: encoder.encode(Meeting()))
+        precondition(legacyMeeting.captureSources == nil && legacyMeeting.audioSources == ["microphone", "system"])
+        let cases: [(CaptureSourceMode, String, [String])] = [
+            (.both, "both", ["microphone", "system"]),
+            (.microphone, "microphone", ["microphone"]),
+            (.system, "system", ["system"])
+        ]
+        for (mode, rawValue, sources) in cases {
+            let encoded = try encoder.encode(mode)
+            let decoded = try decoder.decode(CaptureSourceMode.self, from: encoded)
+            precondition(String(decoding: encoded, as: UTF8.self) == "\"\(rawValue)\"" && decoded == mode)
+            precondition(mode.includesMicrophone == sources.contains("microphone"))
+            precondition(mode.includesSystem == sources.contains("system"))
+            settings.binding(\.captureSources).wrappedValue = mode
+            precondition(AppSettings(file: settings.file).options.captureSources == mode)
+            var meeting = Meeting()
+            meeting.captureSources = mode
+            meeting = try decoder.decode(Meeting.self, from: encoder.encode(meeting))
+            precondition(meeting.captureSources == mode && meeting.audioSources == sources)
+            meeting.importedAudioFilename = "Imported.wav"
+            precondition(meeting.audioSources == ["imported"])
+        }
     }
 
     @MainActor private static func checkAppearance() {

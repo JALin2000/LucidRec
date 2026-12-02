@@ -62,7 +62,7 @@
             print("PASS: real English/Mandarin pause ends at \(Double(actual.frames) / 16000) s; overlap stays in silence")
         }
         let converterTrack = try CaptureTrack(source: "convert", directory: directory, chunks: directory)
-        let converted = try converterTrack.convert(stereoSample(left: 0.25, right: 0.25))
+        let converted = try converterTrack.convert(audioSample(amplitudes: [0.25, 0.25]))
         precondition(converted.count >= 1100 && converted.count <= 1650, "unexpected resample length: \(converted.count)")
         precondition(converted.allSatisfy { $0.isFinite })
         precondition(converted.max()! > 0.20 && converted.max()! < 0.30)
@@ -70,11 +70,178 @@
         try converterTrack.finish(onChunk: { _ in })
 
         let rightOnlyTrack = try CaptureTrack(source: "right-only", directory: directory, chunks: directory)
-        let rightOnly = try rightOnlyTrack.convert(stereoSample(left: 0, right: 0.4))
+        let rightOnly = try rightOnlyTrack.convert(audioSample(amplitudes: [0, 0.4]))
         precondition(rightOnly.max()! > 0.15, "Downmix dropped the right channel")
         try rightOnlyTrack.finish(onChunk: { _ in })
         print("PASS: conversion and right-channel downmix; archive integrity; fixed/adaptive pause-end boundaries; overlap within silence; partial tails; exclusive creation; nonfinite clipping")
+        try await checkSingleSourceSinks(in: directory)
+        try await checkResumedCapture(in: directory)
+        try await checkResumeRollback(in: directory)
+        try checkAppendRepairsHeader(in: directory)
         try await checkMediaImports(in: directory)
+    }
+
+    private static func checkResumedCapture(in directory: URL) async throws {
+        let folder = directory.appendingPathComponent("resumed-capture")
+        let chunks = MeetingFiles.chunks(in: folder)
+        try FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
+        let track = try CaptureTrack(source: "microphone", directory: folder, chunks: chunks)
+        let baseFrame: Int64 = 20_000
+        var firstChunks: [AudioChunk] = []
+        try track.append([Float](repeating: 0.25, count: Int(baseFrame)), at: 0, onChunk: { firstChunks.append($0) })
+        try track.finish(onChunk: { firstChunks.append($0) })
+        let micURL = folder.appendingPathComponent("microphone.wav")
+        let systemURL = folder.appendingPathComponent("system.wav")
+        let original = try Data(contentsOf: micURL)
+        let firstChunk = try Data(contentsOf: URL(fileURLWithPath: firstChunks[0].path))
+
+        let microphone = try CaptureSink(directory: folder, sources: .microphone, resumeAtFrame: baseFrame)
+        let secondChunks = await captureTake(microphone, sources: ["microphone"])
+        let appended = try Data(contentsOf: micURL)
+        let retainedChunk = try Data(contentsOf: URL(fileURLWithPath: firstChunks[0].path))
+        let sharedFrame = Int64((appended.count - 44) / 2)
+        precondition(retainedChunk == firstChunk && appended[44..<original.count] == original.dropFirst(44))
+        precondition(secondChunks.map(\.id) == ["microphone-20000"])
+        precondition(secondChunks[0].start == 1.25 && secondChunks[0].end == Double(sharedFrame) / 16_000)
+        precondition(appended.prefix(44) == waveHeader(for: appended))
+
+        let both = try CaptureSink(directory: folder, sources: .both, resumeAtFrame: sharedFrame)
+        let thirdChunks = await captureTake(both, sources: ["microphone", "system"])
+        let microphoneAudio = try Data(contentsOf: micURL)
+        let systemAudio = try Data(contentsOf: systemURL)
+        let nextFrame = Int64((systemAudio.count - 44) / 2)
+        precondition(microphoneAudio.count == systemAudio.count && microphoneAudio[44..<appended.count] == appended.dropFirst(44))
+        precondition(systemAudio[44..<appended.count].allSatisfy { $0 == 0 } && systemAudio[appended.count...].contains { $0 != 0 })
+        precondition(Set(thirdChunks.map(\.id)) == ["microphone-\(sharedFrame)", "system-\(sharedFrame)"])
+        precondition(thirdChunks.allSatisfy { $0.start == Double(sharedFrame) / 16_000 && $0.end == Double(nextFrame) / 16_000 })
+
+        let systemOnly = try CaptureSink(directory: folder, sources: .system, resumeAtFrame: nextFrame)
+        let fourthChunks = await captureTake(systemOnly, sources: ["system"])
+        let paddedMicrophone = try Data(contentsOf: micURL)
+        let appendedSystem = try Data(contentsOf: systemURL)
+        precondition(fourthChunks.map(\.id) == ["system-\(nextFrame)"])
+        precondition(paddedMicrophone.count == appendedSystem.count && paddedMicrophone.count > microphoneAudio.count)
+        precondition(paddedMicrophone[44..<microphoneAudio.count] == microphoneAudio.dropFirst(44))
+        precondition(paddedMicrophone[microphoneAudio.count...].allSatisfy { $0 == 0 })
+        precondition(appendedSystem[44..<systemAudio.count] == systemAudio.dropFirst(44))
+        precondition(paddedMicrophone.prefix(44) == waveHeader(for: paddedMicrophone) &&
+                     appendedSystem.prefix(44) == waveHeader(for: appendedSystem))
+        print("PASS: resumed WAV append, absolute live chunks, and silence alignment when switching sources")
+    }
+
+    private static func captureTake(_ sink: CaptureSink, sources: [String]) async -> [AudioChunk] {
+        var chunks: [AudioChunk] = []
+        var failure: Error?
+        sink.onChunk = { chunks.append($0) }
+        sink.onFailure = { failure = $0 }
+        sink.setOriginToNow()
+        let stoppedAt = CMClockGetTime(CMClockGetHostTimeClock()).seconds + 0.5
+        sink.queue.async {
+            for source in sources {
+                sink.handleSampleBuffer(audioSample(amplitudes: [0.4, 0.4]), source: source)
+            }
+        }
+        await sink.finish(padToNow: true, stoppedAt: stoppedAt)
+        precondition(failure == nil, failure?.localizedDescription ?? "")
+        return chunks
+    }
+
+    private static func checkResumeRollback(in directory: URL) async throws {
+        let folder = directory.appendingPathComponent("resume-rollback")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let micURL = folder.appendingPathComponent("microphone.wav")
+        let systemURL = folder.appendingPathComponent("system.wav")
+        let writer = try PCM16WaveWriter(url: micURL)
+        try writer.append([Float](repeating: 0.25, count: 16_000))
+        try writer.close()
+        let original = try Data(contentsOf: micURL)
+        let sink = try CaptureSink(directory: folder, sources: .both, resumeAtFrame: 20_000)
+        sink.onChunk = { _ in preconditionFailure("Padding emitted an ASR chunk") }
+        await sink.finish(padToNow: false)
+        let after = try Data(contentsOf: micURL)
+        precondition(after == original && !FileManager.default.fileExists(atPath: systemURL.path))
+
+        let invalid = Data(repeating: 9, count: 44)
+        try invalid.write(to: systemURL, options: .withoutOverwriting)
+        do {
+            _ = try CaptureSink(directory: folder, sources: .both, resumeAtFrame: 20_000)
+            preconditionFailure("Capture opened an invalid archive")
+        } catch let error as CaptureError {
+            precondition(error.localizedDescription.contains("system.wav"))
+        }
+        let micAfter = try Data(contentsOf: micURL)
+        let systemAfter = try Data(contentsOf: systemURL)
+        precondition(micAfter == original && systemAfter == invalid)
+        print("PASS: failed resume restores the original WAV and removes a newly created source")
+    }
+
+    private static func checkAppendRepairsHeader(in directory: URL) throws {
+        let url = directory.appendingPathComponent("checkpoint.wav")
+        let original = try PCM16WaveWriter(url: url)
+        precondition(original.isEmpty)
+        try original.append([0.25, -0.25])
+        try original.close()
+        let wave = try Data(contentsOf: url)
+        var incomplete = Data(wave.prefix(44))
+        incomplete[4] = 36
+        incomplete[40] = 0
+        incomplete.append(wave.dropFirst(44))
+        incomplete.append(0xFF)
+        try incomplete.write(to: url, options: .atomic)
+
+        let resumed = try PCM16WaveWriter(url: url, appendIfExists: true)
+        let repaired = try Data(contentsOf: url)
+        precondition(resumed.frameCount == 2 && !resumed.isEmpty && repaired == wave)
+        try resumed.append([0.5])
+        try resumed.close()
+        let appended = try Data(contentsOf: url)
+        precondition(appended.count == 50 && appended.prefix(44) == waveHeader(for: appended) &&
+                     appended[44..<wave.count] == wave.dropFirst(44))
+    }
+
+    private static func waveHeader(for wave: Data) -> Data {
+        var expected = Data(wave.prefix(44))
+        for (offset, length) in [(4, wave.count - 8), (40, wave.count - 44)] {
+            for byte in 0..<4 { expected[offset + byte] = UInt8(truncatingIfNeeded: length >> (byte * 8)) }
+        }
+        return expected
+    }
+
+    private static func checkSingleSourceSinks(in directory: URL) async throws {
+        for (mode, source, excluded): (CaptureSourceMode, String, String) in [
+            (.microphone, "microphone", "system"), (.system, "system", "microphone")
+        ] {
+            let folder = directory.appendingPathComponent(mode.rawValue + "-only")
+            let sink = try CaptureSink(directory: folder, sources: mode)
+            var chunks: [AudioChunk] = []
+            var failure: Error?
+            var frames: [String: Int64] = [:]
+            sink.onChunk = { chunks.append($0) }
+            sink.onFailure = { failure = $0 }
+            sink.onFrames = { frames[$0] = $1 }
+            sink.setOriginToNow()
+            let stoppedAt = CMClockGetTime(CMClockGetHostTimeClock()).seconds + 2.5
+            sink.queue.async {
+                let sample = mode == .microphone
+                    ? audioSample(amplitudes: [0, 0, 0, 0.4], integerPCM: true)
+                    : audioSample(amplitudes: [0, 0.4])
+                sink.handleSampleBuffer(sample, source: excluded)
+                sink.handleSampleBuffer(sample, source: source)
+            }
+            await sink.finish(padToNow: true, stoppedAt: stoppedAt)
+            precondition(failure == nil, failure?.localizedDescription ?? "")
+            precondition(chunks.map(\.source) == [source] && frames[source, default: 0] > 0 && frames[excluded] == nil)
+            let audio = try Data(contentsOf: folder.appendingPathComponent("\(source).wav"))
+            precondition(audio.count > 44 + 32_000 * 2 && audio.dropFirst(44).contains { $0 != 0 })
+            precondition(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("\(excluded).wav").path))
+        }
+
+        let retryFolder = directory.appendingPathComponent("empty-start")
+        let empty = try CaptureSink(directory: retryFolder, sources: .microphone)
+        await empty.finish(padToNow: false)
+        let retry = try CaptureSink(directory: retryFolder, sources: .microphone)
+        await retry.finish(padToNow: false)
+        print("PASS: single-source sinks write only enabled tracks, downmix four-channel integer mic PCM, and release empty failed starts")
     }
 
     private static func checkMediaImports(in directory: URL) async throws {
@@ -171,7 +338,7 @@
         precondition(frames.append(pixel!, withPresentationTime: .zero))
         video.markAsFinished()
         if let audio {
-            precondition(audio.append(stereoSample(left: 0, right: 0.4)))
+            precondition(audio.append(audioSample(amplitudes: [0, 0.4])))
             audio.markAsFinished()
         }
         writer.endSession(atSourceTime: CMTime(value: 1, timescale: 10))
@@ -180,13 +347,23 @@
         precondition(writer.status == .completed)
     }
 
-    static func stereoSample(left: Float, right: Float) -> CMSampleBuffer {
-        let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
+    private static func audioSample(amplitudes: [Float], integerPCM: Bool = false) -> CMSampleBuffer {
+        let channelCount = AVAudioChannelCount(amplitudes.count)
+        let commonFormat: AVAudioCommonFormat = integerPCM ? .pcmFormatInt16 : .pcmFormatFloat32
+        let layoutTag = channelCount > 2 ? kAudioChannelLayoutTag_DiscreteInOrder | channelCount : kAudioChannelLayoutTag_Stereo
+        let layout = AVAudioChannelLayout(layoutTag: layoutTag)!
+        let format = AVAudioFormat(commonFormat: commonFormat, sampleRate: 48_000,
+                                   interleaved: integerPCM, channelLayout: layout)
         let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800)!
         pcm.frameLength = 4800
-        for (channel, amplitude) in [left, right].enumerated() {
+        for (channel, amplitude) in amplitudes.enumerated() {
             for i in 0..<4800 {
-                pcm.floatChannelData![channel][i] = Float(sin(Double(i) * 2 * .pi * 440 / 48000)) * amplitude
+                let value = Float(sin(Double(i) * 2 * .pi * 440 / 48000)) * amplitude
+                if integerPCM {
+                    pcm.int16ChannelData![channel][i * pcm.stride] = Int16(value * Float(Int16.max))
+                } else {
+                    pcm.floatChannelData![channel][i] = value
+                }
             }
         }
         var description: CMAudioFormatDescription?

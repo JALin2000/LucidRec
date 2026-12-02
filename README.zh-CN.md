@@ -8,7 +8,7 @@
 
 `Apple Silicon` · `macOS 15+` · `Qwen3-ASR-1.7B (MLX)` · `Apache-2.0`
 
-**[下载 v0.6.0 安装包（DMG）](https://github.com/JALin2000/LucidRec/releases/download/v0.6.0/LucidRec-0.6.0-mac-arm64.dmg)**（约 115 MB）· [更新说明](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) · [English](README.md)
+**[下载 v0.6.1 安装包（DMG）](https://github.com/JALin2000/LucidRec/releases/download/v0.6.1/LucidRec-0.6.1-mac-arm64.dmg)**（约 115 MB）· [更新说明](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1) · [English](README.md)
 
 </div>
 
@@ -28,8 +28,9 @@
 
 ## 核心特性
 
-- **双路录音 + 音视频拖拽导入**
-  - 无需会议机器人，自动将麦克风（`我`）和电脑声音（`与会者`）保存为独立 WAV 音轨。
+- **灵活音源选择、同会议续录与音视频导入**
+  - 无需会议机器人，支持 **双路（麦克风 + 电脑声音独立音轨）**、**仅麦克风** 或 **仅电脑声音** 录制。
+  - 支持在**同一场会议中暂停并继续录音**（重启软件也能接续），音频、回放与逐字稿自动无缝合并。
   - 支持导入常见**音频与视频**文件（`mp4`、`mov`、`m4v`、`mp3`、`m4a`、`wav`、`aac`、`flac`、`aiff`、`caf`），点击“导入”或直接**拖入主窗口 / 左侧指定文件夹**即可自动剥离音轨并转写，不会重复复制庞大的原视频文件。
 - **完全本地的多语种 AI 识别（`Qwen3-ASR-1.7B` · MLX）**
   - 支持**普通话、英语、粤语及多语种混合发言**，可自动识别，也可按需锁定单一语种。

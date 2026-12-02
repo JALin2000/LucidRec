@@ -8,7 +8,7 @@ Use an Apple Silicon Mac with macOS 15 or later. A 16 GB machine is recommended;
 
 Allow at least 6 GB for the app and one model, with additional space for download work files and recordings. A packaged app contains its own Python runtime. No developer tools or account are needed to use that package.
 
-The [v0.6.0 GitHub release](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0) provides the LucidRec preview installer. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
+The [v0.6.1 GitHub release](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1) provides the LucidRec preview installer. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
 
 ## Install the preview DMG
 

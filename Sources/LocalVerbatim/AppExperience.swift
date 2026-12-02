@@ -112,6 +112,15 @@ final class AppExperience: ObservableObject {
     private func applyAppearance(_ appearance: NSAppearance?, to window: NSWindow) {
         guard !Self.isStatusBarWindow(window), window.appearance?.name != appearance?.name else { return }
         window.appearance = appearance
+        refreshAppearance(in: window)
+        // Flush any AppKit controls recreated by SwiftUI during the same appearance transaction.
+        DispatchQueue.main.async { [weak self, weak window] in
+            guard let self, let window else { return }
+            self.refreshAppearance(in: window)
+        }
+    }
+
+    private func refreshAppearance(in window: NSWindow) {
         if let contentView = window.contentView { invalidateAppearance(in: contentView) }
         window.displayIfNeeded()
     }

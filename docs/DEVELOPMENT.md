@@ -17,7 +17,7 @@ git clone https://github.com/JALin2000/LucidRec.git
 cd LucidRec
 ```
 
-Run the commands below from this directory, which contains `Package.swift` and `setup.command`. v0.6.0 has an explicitly unnotarized preview installer; see the [installation guide](INSTALL.md). See [Contributing](../CONTRIBUTING.md) before submitting changes.
+Run the commands below from this directory, which contains `Package.swift` and `setup.command`. v0.6.1 has an explicitly unnotarized preview installer; see the [installation guide](INSTALL.md). See [Contributing](../CONTRIBUTING.md) before submitting changes.
 
 ## Development app
 

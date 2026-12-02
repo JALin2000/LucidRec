@@ -1,6 +1,6 @@
 import Foundation
 import Combine
-import AVFoundation
+@preconcurrency import AVFoundation
 import AudioToolbox
 import ScreenCaptureKit
 import CoreMedia
@@ -84,8 +84,8 @@ private enum CaptureError: LocalizedError {
     }
 }
 
-/// Captures both sources with a single ScreenCaptureKit clock. No screen frames
-/// are requested, received, or saved. All recording buffers are bounded.
+/// Routes microphone-only recordings through AVFoundation. ScreenCaptureKit
+/// handles system audio and keeps both tracks synchronized in dual-source mode.
 @MainActor
 final class AudioCapture: ObservableObject {
     @Published private(set) var micLevel: Double = 0
@@ -98,9 +98,12 @@ final class AudioCapture: ObservableObject {
     @Published private(set) var warning: String?
 
     private var stream: SCStream?
+    private var captureSession: AVCaptureSession?
+    private var captureSessionQueue: DispatchQueue?
+    private var runtimeErrorObserver: NSObjectProtocol?
     private var sink: CaptureSink?
     private var isStarting = false
-    private var isStopping = false
+    private var stopTask: Task<Void, Never>?
     private var sessionID: UUID?
     private var deviceTimer: Timer?
     private var selectedMicrophoneID = ""
@@ -109,139 +112,242 @@ final class AudioCapture: ObservableObject {
 
     func cancelPendingStart() { if isStarting { sessionID = nil } }
 
-    func start(directory: URL, microphoneID: String = "", includeOwnAudio: Bool = false, onChunk: @escaping (AudioChunk) -> Void) async throws {
-        guard !isRecording, !isStarting, !isStopping else {
+    func start(directory: URL, microphoneID: String = "", sources: CaptureSourceMode = .both,
+               includeOwnAudio: Bool = false, resumeAtFrame: Int64? = nil,
+               onChunk: @escaping (AudioChunk) -> Void) async throws {
+        guard !isRecording, !isStarting, stopTask == nil else {
             throw CaptureError.message("录音已经开始，请先结束当前会议。")
         }
         isStarting = true
-        let attempt = UUID(); sessionID = attempt
+        let attempt = UUID()
+        sessionID = attempt
         error = nil
         warning = nil
         micFrames = 0
         systemFrames = 0
+        microphoneName = ""
         defer { isStarting = false }
 
         do {
-            let microphoneAllowed = try await boundedOperation(seconds: 30, message: tr("麦克风授权等待超时。请完成系统授权后重试，或打开设置检查权限。", "Microphone permission timed out. Complete the system prompt, then retry or check permissions in Settings.")) {
-                await AVCaptureDevice.requestAccess(for: .audio)
+            let microphone = sources.includesMicrophone ? try await resolveMicrophone(microphoneID, attempt: attempt) : nil
+            let configuration = sources.includesSystem
+                ? try await screenAudioConfiguration(microphone: microphone, includeOwnAudio: includeOwnAudio, attempt: attempt)
+                : nil
+            let newSink = try CaptureSink(directory: directory, sources: sources, resumeAtFrame: resumeAtFrame)
+            configureCallbacks(for: newSink, onChunk: onChunk)
+            sink = newSink
+            if let (filter, configuration) = configuration {
+                let newStream = SCStream(filter: filter, configuration: configuration, delegate: newSink)
+                try newStream.addStreamOutput(newSink, type: .audio, sampleHandlerQueue: newSink.queue)
+                if sources.includesMicrophone {
+                    try newStream.addStreamOutput(newSink, type: .microphone, sampleHandlerQueue: newSink.queue)
+                }
+                stream = newStream
+                newSink.setOriginToNow()
+                try await boundedOperation(seconds: 15, message: Self.startTimeout) {
+                    try await newStream.startCapture()
+                    if self.sessionID != attempt || Task.isCancelled {
+                        try? await newStream.stopCapture()
+                        throw CancellationError()
+                    }
+                }
+            } else if let microphone {
+                try await startMicrophoneCapture(microphone, sink: newSink)
             }
             try Task.checkCancellation()
-            guard self.sessionID == attempt else { throw CancellationError() }
-            guard microphoneAllowed else {
-                throw CaptureError.message("请在系统设置 → 隐私与安全性 → 麦克风中允许澄录（LucidRec），然后重新开始录音。")
-            }
-            let selectedDevice = microphoneID.isEmpty ? AVCaptureDevice.default(for: .audio) : AVCaptureDevice(uniqueID: microphoneID)
-            guard let microphone = selectedDevice, microphone.isConnected else {
-                throw CaptureError.message("没有找到可用的麦克风。请在系统设置 → 声音 → 输入中选择输入设备。")
-            }
-            // This is ScreenCaptureKit's standard system permission flow. Asking
-            // for shareable content does not begin a recording.
-            self.microphoneName = microphone.localizedName
-            self.selectedMicrophoneID = microphone.uniqueID
-            self.followsDefault = microphoneID.isEmpty
-            let content = try await boundedOperation(seconds: 25, message: tr("系统音频授权等待超时。请在设置中检查屏幕与系统音频录制权限，然后重试。", "System audio permission timed out. Check Screen & System Audio Recording in Settings, then retry.")) {
-                try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            }
-            try Task.checkCancellation()
-            guard self.sessionID == attempt else { throw CancellationError() }
-            guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-                throw CaptureError.message("没有可用的显示器，无法建立电脑音频采集。")
-            }
-            let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-            let configuration = SCStreamConfiguration()
-            configuration.width = 2
-            configuration.height = 2
-            configuration.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 60)
-            configuration.queueDepth = 3
-            configuration.showsCursor = false
-            configuration.capturesAudio = true
-            configuration.excludesCurrentProcessAudio = !includeOwnAudio
-            configuration.sampleRate = 16_000
-            configuration.channelCount = 1
-            configuration.captureMicrophone = true
-            // Match Apple's WWDC24 microphone sample explicitly instead of
-            // relying on implicit default-device resolution.
-            configuration.microphoneCaptureDeviceID = microphone.uniqueID
-
-            let newSink = try CaptureSink(directory: directory)
-            newSink.onChunk = { chunk in
-                DispatchQueue.main.async { onChunk(chunk) }
-            }
-            newSink.onLevel = { [weak self] source, level in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if source == "microphone" { self.micLevel = level }
-                    else { self.systemLevel = level }
-                }
-            }
-            newSink.onFrames = { [weak self] source, frames in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    if source == "microphone" { self.micFrames = frames }
-                    else { self.systemFrames = frames }
-                }
-            }
-            newSink.onWarning = { [weak self] warning in
-                DispatchQueue.main.async { self?.warning = warning }
-            }
-            newSink.onFailure = { [weak self] failure in
-                DispatchQueue.main.async {
-                    guard let self else { return }
-                    self.error = "录音已停止：\(failure.localizedDescription)"
-                    if !self.isStopping { Task { await self.stop() } }
-                }
-            }
-            let newStream = SCStream(filter: filter, configuration: configuration, delegate: newSink)
-            try newStream.addStreamOutput(newSink, type: .audio, sampleHandlerQueue: newSink.queue)
-            try newStream.addStreamOutput(newSink, type: .microphone, sampleHandlerQueue: newSink.queue)
-            self.sink = newSink
-            self.stream = newStream
-            newSink.setOriginToNow()
-            try await boundedOperation(seconds: 15, message: tr("音频设备启动超时，请检查设备和权限后重试。", "The audio device did not start in time. Check the device and permissions, then retry.")) {
-                try await newStream.startCapture()
-                if self.sessionID != attempt || Task.isCancelled {
-                    try? await newStream.stopCapture()
-                    throw CancellationError()
-                }
-            }
-            try Task.checkCancellation()
-            guard self.sessionID == attempt else { throw CancellationError() }
+            guard sessionID == attempt else { throw CancellationError() }
+            if let error { throw CaptureError.message(error) }
             isRecording = true
-            deviceTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.checkDevice() }
+            if sources.includesMicrophone {
+                deviceTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.sessionID == attempt else { return }
+                        self.checkDevice()
+                    }
+                }
             }
         } catch {
             sessionID = nil
             if !(error is CancellationError) { self.error = error.localizedDescription }
-            if let stream { try? await boundedOperation(seconds: 4, message: "Stopping the audio device timed out") { try await stream.stopCapture() } }
-            if let sink { await sink.finish(padToNow: false) }
-            stream = nil
+            try? await stopBackend(timeout: 4)
+            await sink?.finish(padToNow: false)
             sink = nil
             isRecording = false
+            micLevel = 0
+            systemLevel = 0
             throw error
         }
     }
 
-    /// Drains both callback queues and writes the final partial chunks before
-    /// returning. Already emitted onChunk callbacks run before this completes.
-    func stop() async {
-        guard !isStopping, stream != nil || sink != nil else { return }
-        isStopping = true
-        sessionID = nil
-        deviceTimer?.invalidate(); deviceTimer = nil
-        let stoppedAt = CMClockGetTime(CMClockGetHostTimeClock()).seconds
-        if let stream {
-            do { try await boundedOperation(seconds: 8, message: tr("停止音频设备超时，已保存收到的录音。", "Stopping the audio device timed out; received audio is saved.")) { try await stream.stopCapture() } }
-            catch { if self.error == nil { self.error = error.localizedDescription } }
+    private static var startTimeout: String {
+        tr("音频设备启动超时，请检查设备和权限后重试。", "The audio device did not start in time. Check the device and permissions, then retry.")
+    }
+
+    private func resolveMicrophone(_ microphoneID: String, attempt: UUID) async throws -> AVCaptureDevice {
+        let allowed = try await boundedOperation(seconds: 30, message: tr("麦克风授权等待超时。请完成系统授权后重试，或打开设置检查权限。", "Microphone permission timed out. Complete the system prompt, then retry or check permissions in Settings.")) {
+            await AVCaptureDevice.requestAccess(for: .audio)
         }
-        if let sink { await sink.finish(padToNow: true, stoppedAt: stoppedAt) }
-        stream = nil
+        try Task.checkCancellation()
+        guard sessionID == attempt else { throw CancellationError() }
+        guard allowed else {
+            throw CaptureError.message("请在系统设置 → 隐私与安全性 → 麦克风中允许澄录（LucidRec），然后重新开始录音。")
+        }
+        let selectedDevice = microphoneID.isEmpty ? AVCaptureDevice.default(for: .audio) : AVCaptureDevice(uniqueID: microphoneID)
+        guard let microphone = selectedDevice, microphone.isConnected else {
+            throw CaptureError.message("没有找到可用的麦克风。请在系统设置 → 声音 → 输入中选择输入设备。")
+        }
+        microphoneName = microphone.localizedName
+        selectedMicrophoneID = microphone.uniqueID
+        followsDefault = microphoneID.isEmpty
+        return microphone
+    }
+
+    private func screenAudioConfiguration(microphone: AVCaptureDevice?, includeOwnAudio: Bool, attempt: UUID) async throws -> (SCContentFilter, SCStreamConfiguration) {
+        let content = try await boundedOperation(seconds: 25, message: tr("系统音频授权等待超时。请在设置中检查屏幕与系统音频录制权限，然后重试。", "System audio permission timed out. Check Screen & System Audio Recording in Settings, then retry.")) {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
+        try Task.checkCancellation()
+        guard sessionID == attempt else { throw CancellationError() }
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
+            throw CaptureError.message("没有可用的显示器，无法建立电脑音频采集。")
+        }
+        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
+        let configuration = SCStreamConfiguration()
+        configuration.width = 2
+        configuration.height = 2
+        configuration.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 60)
+        configuration.queueDepth = 3
+        configuration.showsCursor = false
+        configuration.capturesAudio = true
+        configuration.excludesCurrentProcessAudio = !includeOwnAudio
+        configuration.sampleRate = 16_000
+        configuration.channelCount = 1
+        configuration.captureMicrophone = microphone != nil
+        if let microphone { configuration.microphoneCaptureDeviceID = microphone.uniqueID }
+        return (filter, configuration)
+    }
+
+    private func startMicrophoneCapture(_ microphone: AVCaptureDevice, sink: CaptureSink) async throws {
+        let session = AVCaptureSession()
+        let input = try AVCaptureDeviceInput(device: microphone)
+        let output = AVCaptureAudioDataOutput()
+        guard session.canAddInput(input) else {
+            throw CaptureError.message(tr("无法连接所选麦克风。请检查输入设备后重试。", "Could not connect the selected microphone. Check the input device and retry."))
+        }
+        session.addInput(input)
+        guard session.canAddOutput(output) else {
+            throw CaptureError.message(tr("无法建立麦克风音频输出。", "Could not set up microphone audio output."))
+        }
+        output.audioSettings = nil // Keep the device's channels for downmixing.
+        output.setSampleBufferDelegate(sink, queue: sink.queue)
+        session.addOutput(output)
+
+        // Serialize start and stop on a queue owned by this session. A stop
+        // requested after a start timeout still runs when startRunning returns.
+        let queue = DispatchQueue(label: "LocalVerbatim.capture.microphone", qos: .userInitiated)
+        captureSession = session
+        captureSessionQueue = queue
+        runtimeErrorObserver = NotificationCenter.default.addObserver(forName: AVCaptureSession.runtimeErrorNotification,
+                                                                      object: session, queue: nil) { [weak sink] notification in
+            let failure = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
+            sink?.fail(failure ?? CaptureError.message(tr("麦克风采集发生错误。", "Microphone capture encountered an error.")))
+        }
+        sink.setOriginToNow()
+        try await boundedOperation(seconds: 15, message: Self.startTimeout) {
+            let running = await withCheckedContinuation { continuation in
+                queue.async {
+                    session.startRunning()
+                    continuation.resume(returning: session.isRunning)
+                }
+            }
+            guard running else {
+                throw CaptureError.message(tr("无法启动麦克风录音。请检查设备和权限后重试。", "Could not start microphone recording. Check the device and permissions, then retry."))
+            }
+        }
+    }
+
+    private func configureCallbacks(for sink: CaptureSink, onChunk: @escaping (AudioChunk) -> Void) {
+        sink.onChunk = { chunk in DispatchQueue.main.async { onChunk(chunk) } }
+        sink.onLevel = { [weak self, weak sink] source, level in
+            DispatchQueue.main.async {
+                guard let self, let sink, self.sink === sink else { return }
+                if source == "microphone" { self.micLevel = level }
+                else { self.systemLevel = level }
+            }
+        }
+        sink.onFrames = { [weak self, weak sink] source, frames in
+            DispatchQueue.main.async {
+                guard let self, let sink, self.sink === sink else { return }
+                if source == "microphone" { self.micFrames = frames }
+                else { self.systemFrames = frames }
+            }
+        }
+        sink.onWarning = { [weak self, weak sink] warning in
+            DispatchQueue.main.async {
+                guard let self, let sink, self.sink === sink else { return }
+                self.warning = warning
+            }
+        }
+        sink.onFailure = { [weak self, weak sink] failure in
+            DispatchQueue.main.async {
+                guard let self, let sink, self.sink === sink else { return }
+                self.error = "录音已停止：\(failure.localizedDescription)"
+                if self.isRecording && self.stopTask == nil {
+                    Task {
+                        if self.sink === sink { await self.stop() }
+                    }
+                }
+            }
+        }
+    }
+
+    private func stopBackend(timeout: Double) async throws {
+        if let runtimeErrorObserver { NotificationCenter.default.removeObserver(runtimeErrorObserver) }
+        runtimeErrorObserver = nil
+        defer {
+            stream = nil
+            captureSession = nil
+            captureSessionQueue = nil
+        }
+        let message = tr("停止音频设备超时，已保存收到的录音。", "Stopping the audio device timed out; received audio is saved.")
+        if let stream {
+            try await boundedOperation(seconds: timeout, message: message) { try await stream.stopCapture() }
+        } else if let captureSession, let captureSessionQueue {
+            try await boundedOperation(seconds: timeout, message: message) {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    captureSessionQueue.async {
+                        if captureSession.isRunning { captureSession.stopRunning() }
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains the audio callback queue and delivers final chunks before returning.
+    func stop() async {
+        if let stopTask { await stopTask.value; return }
+        guard !isStarting, sink != nil else { return }
+        let task = Task { await finishRecording() }
+        stopTask = task
+        await task.value
+        stopTask = nil
+    }
+
+    private func finishRecording() async {
+        sessionID = nil
+        deviceTimer?.invalidate()
+        deviceTimer = nil
+        let stoppedAt = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        do { try await stopBackend(timeout: 8) }
+        catch { if self.error == nil { self.error = error.localizedDescription } }
+        await sink?.finish(padToNow: true, stoppedAt: stoppedAt)
         sink = nil
         isRecording = false
         micLevel = 0
         systemLevel = 0
-        isStopping = false
     }
+
     private func checkDevice() {
         guard isRecording else { return }
         if AVCaptureDevice(uniqueID: selectedMicrophoneID)?.isConnected != true {
@@ -250,17 +356,19 @@ final class AudioCapture: ObservableObject {
             warning = tr("系统默认麦克风已改变。本场仍使用：", "The default microphone changed. This recording is still using: ") + microphoneName
         }
     }
-
 }
 
-private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "LocalVerbatim.capture.audio", qos: .userInitiated)
     var onChunk: ((AudioChunk) -> Void)?
     var onLevel: ((String, Double) -> Void)?
     var onFrames: ((String, Int64) -> Void)?
     var onFailure: ((Error) -> Void)?
     var onWarning: ((String?) -> Void)?
-    private var tracks: [String: CaptureTrack]
+    private var tracks: [String: CaptureTrack] = [:]
+    private var inactiveArchives: [PCM16WaveWriter] = []
+    private let baseFrame: Int64
+    private let isResuming: Bool
     private var origin = 0.0
     private var finished = false
     private var failed = false
@@ -268,20 +376,37 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @un
     private var lastMicSignal = 0.0
     private var quietMicWarning = false
 
-    init(directory: URL) throws {
+    init(directory: URL, sources: CaptureSourceMode, resumeAtFrame: Int64? = nil) throws {
+        baseFrame = max(0, resumeAtFrame ?? 0)
+        isResuming = resumeAtFrame != nil
+        super.init()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let chunkDirectory = MeetingFiles.chunks(in: directory)
         try FileManager.default.createDirectory(at: chunkDirectory, withIntermediateDirectories: true)
-        tracks = [
-            "microphone": try CaptureTrack(source: "microphone", directory: directory, chunks: chunkDirectory),
-            "system": try CaptureTrack(source: "system", directory: directory, chunks: chunkDirectory)
-        ]
-        super.init()
+        do {
+            for source in sources.sources {
+                tracks[source] = try CaptureTrack(source: source, directory: directory, chunks: chunkDirectory,
+                                                  baseFrame: baseFrame, appendExisting: isResuming)
+            }
+            if isResuming {
+                for source in CaptureSourceMode.both.sources where tracks[source] == nil {
+                    let url = directory.appendingPathComponent("\(source).wav")
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        inactiveArchives.append(try PCM16WaveWriter(url: url, appendIfExists: true))
+                    }
+                }
+            }
+        } catch {
+            for track in tracks.values { try? track.rollbackToInitial() }
+            // Inactive archives have not received any padding yet.
+            throw error
+        }
     }
 
     func setOriginToNow() {
-        // Called before startCapture, before callbacks can enter the queue.
+        // Called before capture starts, before callbacks can enter the queue.
         origin = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        guard tracks["microphone"] != nil else { return }
         let watchdog = DispatchSource.makeTimerSource(queue: queue)
         watchdog.schedule(deadline: .now() + 5, repeating: 1)
         watchdog.setEventHandler { [weak self] in
@@ -289,7 +414,10 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @un
             let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
             if mic.receivedFrames == 0 || now - mic.lastReceivedTime > 5 {
                 self.failed = true
-                self.onFailure?(CaptureError.message("麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音；电脑音频已保留。"))
+                let message = self.tracks["system"] != nil
+                    ? "麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音；电脑音频已保留。"
+                    : tr("麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音。", "No microphone audio arrived. Check the input device and microphone permission, then retry.")
+                self.onFailure?(CaptureError.message(message))
             } else if now - max(self.origin, self.lastMicSignal) >= 8 && !self.quietMicWarning {
                 self.quietMicWarning = true
                 self.onWarning?("麦克风持续没有声音。使用 MacBook 内置麦克风时请打开屏幕上盖，并检查静音和输入设备。录音仍在继续。")
@@ -300,16 +428,22 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard !finished, !failed, sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
-        let source: String
         switch type {
-        case .audio: source = "system"
-        case .microphone: source = "microphone"
-        default: return
+        case .audio: handleSampleBuffer(sampleBuffer, source: "system")
+        case .microphone: handleSampleBuffer(sampleBuffer, source: "microphone")
+        default: break
         }
+    }
+
+    func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+        handleSampleBuffer(sampleBuffer, source: "microphone")
+    }
+
+    func handleSampleBuffer(_ sampleBuffer: CMSampleBuffer, source: String) {
+        guard !finished, !failed, sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
         guard let track = tracks[source] else { return }
         do {
-            let samples = try track.convert(sampleBuffer)
+            let samples = try track.convert(sampleBuffer, averagingChannels: source == "microphone")
             guard !samples.isEmpty else { return }
             let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
             let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
@@ -319,8 +453,8 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @un
                 lastMicSignal = now
                 if quietMicWarning { quietMicWarning = false; onWarning?(nil) }
             }
-            // ScreenCaptureKit uses the host clock. The fallback protects file
-            // sizes if a driver supplies invalid/discontinuous timestamps.
+            // Use host-clock timestamps when available. The fallback protects
+            // file sizes if a driver uses another clock or supplies bad timestamps.
             let timestamp = presentationTime.isFinite && abs(presentationTime - now) < 5
                 ? presentationTime : now - Double(samples.count) / CaptureTrack.rate
             try track.append(samples, at: max(0, timestamp - origin), onChunk: { self.onChunk?($0) })
@@ -338,6 +472,10 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @un
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        fail(error)
+    }
+
+    func fail(_ error: Error) {
         queue.async {
             guard !self.finished, !self.failed else { return }
             self.failed = true
@@ -353,23 +491,53 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, @un
                     self.microphoneWatchdog?.cancel()
                     self.microphoneWatchdog = nil
                     let ending = max(0, (stoppedAt ?? CMClockGetTime(CMClockGetHostTimeClock()).seconds) - self.origin)
-                    if padToNow && !self.failed && ending > 2 && self.tracks["microphone"]?.receivedFrames == 0 {
+                    if padToNow, !self.failed, ending > 2, let microphone = self.tracks["microphone"], microphone.receivedFrames == 0 {
                         self.failed = true
-                        self.onFailure?(CaptureError.message("本次录音没有收到麦克风数据，电脑音频已保留。请检查输入设备与麦克风权限。"))
+                        let message = self.tracks["system"] != nil
+                            ? "本次录音没有收到麦克风数据，电脑音频已保留。请检查输入设备与麦克风权限。"
+                            : tr("本次录音没有收到麦克风数据。请检查输入设备与麦克风权限。", "This recording received no microphone data. Check the input device and microphone permission.")
+                        self.onFailure?(CaptureError.message(message))
                     }
-                    for track in self.tracks.values {
-                        do {
-                            self.onFrames?(track.source, track.receivedFrames)
-                            let finalFrame = padToNow && !self.failed ? Int64((ending * CaptureTrack.rate).rounded()) : nil
-                            try track.finish(padTo: finalFrame, onChunk: { self.onChunk?($0) })
-                        } catch { self.onFailure?(error) }
+                    if !padToNow && self.tracks.values.allSatisfy({ $0.receivedFrames == 0 }) {
+                        for track in self.tracks.values {
+                            do { try track.rollbackToInitial() }
+                            catch { self.onFailure?(error) }
+                        }
+                    } else {
+                        self.finishTracks(padTo: padToNow && !self.failed
+                            ? self.baseFrame + Int64((ending * CaptureTrack.rate).rounded()) : nil)
                     }
                     self.tracks.removeAll()
+                    self.inactiveArchives.removeAll()
                 }
                 // Main-queue FIFO guarantees final chunk delivery before stop()
                 // returns to its caller and marks the meeting finished.
                 DispatchQueue.main.async { continuation.resume() }
             }
+        }
+    }
+
+    private func finishTracks(padTo target: Int64?) {
+        let deliver: (AudioChunk) -> Void = { self.onChunk?($0) }
+        // Draining a resampler can extend a track past the stop timestamp.
+        // Align all archives to the longest track after those samples arrive.
+        var finalFrame = target ?? baseFrame
+        for track in tracks.values {
+            onFrames?(track.source, track.receivedFrames)
+            do { try track.flushConverter(onChunk: deliver) }
+            catch { onFailure?(error) }
+            finalFrame = max(finalFrame, track.writtenFrames)
+        }
+        for archive in inactiveArchives { finalFrame = max(finalFrame, archive.frameCount) }
+        for track in tracks.values {
+            do { try track.finish(padTo: target != nil || isResuming ? finalFrame : nil, onChunk: deliver) }
+            catch { onFailure?(error) }
+        }
+        for archive in inactiveArchives {
+            do {
+                try archive.padSilence(frames: finalFrame - archive.frameCount)
+                try archive.close()
+            } catch { onFailure?(error) }
         }
     }
 }
@@ -381,8 +549,10 @@ private final class CaptureTrack {
     let source: String
     let chunks: URL
     private let archive: PCM16WaveWriter
+    private let baseFrame: Int64
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
     private var converter: AVAudioConverter?
+    private var floatConverter: AVAudioConverter?
     private var inputFormat: AVAudioFormat?
     private var rolling: [Float] = []
     private var rollingStart: Int64 = 0
@@ -392,16 +562,37 @@ private final class CaptureTrack {
     var lastReceivedTime: Double = 0
     var receivedFrames: Int64 = 0
 
-    init(source: String, directory: URL, chunks: URL) throws {
+    init(source: String, directory: URL, chunks: URL, baseFrame: Int64 = 0, appendExisting: Bool = false) throws {
         self.source = source
         self.chunks = chunks
-        archive = try PCM16WaveWriter(url: directory.appendingPathComponent("\(source).wav"))
+        archive = try PCM16WaveWriter(url: directory.appendingPathComponent("\(source).wav"), appendIfExists: appendExisting)
+        writtenFrames = archive.frameCount
+        self.baseFrame = max(baseFrame, writtenFrames)
+        do { try archive.padSilence(frames: self.baseFrame - writtenFrames) }
+        catch {
+            try? archive.rollbackToInitial()
+            throw error
+        }
+        writtenFrames = self.baseFrame
+        rollingStart = self.baseFrame
+        lastEmittedEnd = self.baseFrame
         rolling.reserveCapacity(Self.windowFrames + 8_192)
     }
 
     func convert(_ sampleBuffer: CMSampleBuffer, averagingChannels: Bool = false) throws -> [Float] {
-        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
-              let format = AVAudioFormat(cmAudioFormatDescription: description) as AVAudioFormat? else {
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer) else {
+            throw CaptureError.message("音频设备没有提供有效的 PCM 格式。")
+        }
+        let format: AVAudioFormat
+        if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
+           asbd.pointee.mChannelsPerFrame > 2, CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: nil) == nil,
+           let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | asbd.pointee.mChannelsPerFrame),
+           let discreteFormat = AVAudioFormat(streamDescription: asbd, channelLayout: layout) {
+            // Preserve every input channel when a multichannel device omits speaker labels.
+            format = discreteFormat
+        } else if let describedFormat = AVAudioFormat(cmAudioFormatDescription: description) as AVAudioFormat? {
+            format = describedFormat
+        } else {
             throw CaptureError.message("音频设备没有提供有效的 PCM 格式。")
         }
         var requiredSize = 0
@@ -431,18 +622,37 @@ private final class CaptureTrack {
 
         // Decode all channels before mixing, so right-only or other isolated
         // channel content survives even if a mono reader would select channel 0.
-        guard let channels = input.floatChannelData,
+        let mixingError = CaptureError.message(tr("无法混合音频声道。", "Could not mix the audio channels."))
+        let mixingInput: AVAudioPCMBuffer
+        if input.floatChannelData != nil {
+            mixingInput = input
+        } else {
+            // AVCaptureAudioDataOutput can deliver integer PCM in the device's native format.
+            if floatConverter?.inputFormat != format {
+                let floatFormat = format.channelLayout.map {
+                    AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channelLayout: $0)
+                } ?? AVAudioFormat(standardFormatWithSampleRate: format.sampleRate, channels: format.channelCount)
+                floatConverter = floatFormat.flatMap { AVAudioConverter(from: format, to: $0) }
+            }
+            guard let floatConverter,
+                  let floatBuffer = AVAudioPCMBuffer(pcmFormat: floatConverter.outputFormat, frameCapacity: input.frameLength) else {
+                throw mixingError
+            }
+            try floatConverter.convert(to: floatBuffer, from: input)
+            mixingInput = floatBuffer
+        }
+        guard let channels = mixingInput.floatChannelData,
               let monoFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate,
                                              channels: 1, interleaved: false),
-              let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: input.frameLength),
+              let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: mixingInput.frameLength),
               let output = mono.floatChannelData?[0] else {
-            throw CaptureError.message(tr("无法混合音频声道。", "Could not mix the audio channels."))
+            throw mixingError
         }
-        mono.frameLength = input.frameLength
+        mono.frameLength = mixingInput.frameLength
         let channelCount = Int(format.channelCount)
         let divisor = Float(channelCount)
-        let stride = input.stride
-        for frame in 0..<Int(input.frameLength) {
+        let stride = mixingInput.stride
+        for frame in 0..<Int(mixingInput.frameLength) {
             var sum: Float = 0
             let offset = frame * stride
             for channel in 0..<channelCount { sum += channels[channel][offset] }
@@ -450,6 +660,8 @@ private final class CaptureTrack {
         }
         return try convert(mono)
     }
+
+    func rollbackToInitial() throws { try archive.rollbackToInitial() }
 
     private func convert(_ input: AVAudioPCMBuffer) throws -> [Float] {
         let format = input.format
@@ -483,7 +695,7 @@ private final class CaptureTrack {
     }
 
     func append(_ samples: [Float], at seconds: Double, onChunk: (AudioChunk) -> Void) throws {
-        let target = Int64((seconds * Self.rate).rounded())
+        let target = baseFrame + Int64((seconds * Self.rate).rounded())
         let tolerance: Int64 = 640 // tolerate up to 40 ms of driver timestamp jitter
         if target > writtenFrames + tolerance { try pad(to: target, onChunk: onChunk) }
         let skip = target < writtenFrames - tolerance ? Int(min(Int64(samples.count), writtenFrames - target)) : 0
@@ -550,9 +762,13 @@ private final class CaptureTrack {
         return samples
     }
 
-    func finish(padTo target: Int64? = nil, onChunk: (AudioChunk) -> Void) throws {
+    func flushConverter(onChunk: (AudioChunk) -> Void) throws {
         let tail = try drainConverter()
         if !tail.isEmpty { try appendContinuous(tail, onChunk: onChunk) }
+    }
+
+    func finish(padTo target: Int64? = nil, onChunk: (AudioChunk) -> Void) throws {
+        try flushConverter(onChunk: onChunk)
         if let target { try pad(to: target, onChunk: onChunk) }
         if !rolling.isEmpty && writtenFrames > lastEmittedEnd {
             try emit(rolling, start: rollingStart, onChunk: onChunk)
@@ -566,24 +782,89 @@ private final class CaptureTrack {
 /// The file always has a playable header, refreshed at most two seconds apart.
 private final class PCM16WaveWriter {
     private let handle: FileHandle
+    private let url: URL
+    private let initialByteCount: UInt32
     private var byteCount: UInt32 = 0
     private var lastCheckpointBytes: UInt32 = 0
     private var closed = false
 
-    init(url: URL) throws {
-        // Never truncate an earlier recording, including a retry after failure.
-        try Data().write(to: url, options: .withoutOverwriting)
-        handle = try FileHandle(forWritingTo: url)
-        try handle.write(contentsOf: Self.header(dataBytes: 0))
+    convenience init(url: URL) throws {
+        try self.init(url: url, appendIfExists: false)
     }
 
-    func append(_ samples: [Float]) throws {
-        guard !closed else { throw CaptureError.message("录音文件已经关闭。") }
-        let bytes = UInt64(samples.count) * 2
-        guard UInt64(byteCount) + bytes <= UInt64(UInt32.max) - 36 else {
-            throw CaptureError.message("单次录音超过 WAV 文件大小上限，请开始新的会议。")
+    init(url: URL, appendIfExists: Bool) throws {
+        self.url = url
+        if appendIfExists && FileManager.default.fileExists(atPath: url.path) {
+            let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+            guard attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = (attributes[.size] as? NSNumber)?.uint64Value, size >= 44 else {
+                throw Self.invalidArchive(url)
+            }
+            let fullSampleBytes = (size - 44) / 2 * 2
+            guard fullSampleBytes <= UInt64(UInt32.max) - 36 else { throw Self.sizeLimitError }
+            let opened = try FileHandle(forUpdating: url)
+            do {
+                let expected = Self.header(dataBytes: UInt32(fullSampleBytes))
+                guard let header = try opened.read(upToCount: 44), header.count == 44,
+                      header.prefix(4) == expected.prefix(4),
+                      header[8..<40] == expected[8..<40] else { throw Self.invalidArchive(url) }
+                if header != expected || size != 44 + fullSampleBytes {
+                    try opened.truncate(atOffset: 44 + fullSampleBytes)
+                    try opened.seek(toOffset: 0)
+                    try opened.write(contentsOf: expected)
+                    try opened.synchronize()
+                }
+                try opened.seek(toOffset: 44 + fullSampleBytes)
+            } catch {
+                try? opened.close()
+                throw error
+            }
+            handle = opened
+            initialByteCount = UInt32(fullSampleBytes)
+            byteCount = initialByteCount
+            lastCheckpointBytes = initialByteCount
+            return
         }
-        try handle.write(contentsOf: AudioWindowing.pcm16(samples))
+
+        // Never truncate an earlier recording, including a retry after failure.
+        try Data().write(to: url, options: .withoutOverwriting)
+        initialByteCount = 0
+        do {
+            handle = try FileHandle(forWritingTo: url)
+            try handle.write(contentsOf: Self.header(dataBytes: 0))
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
+        }
+    }
+
+    var frameCount: Int64 { Int64(byteCount / 2) }
+
+    func append(_ samples: [Float]) throws {
+        try appendPCM(AudioWindowing.pcm16(samples))
+    }
+
+    func padSilence(frames: Int64) throws {
+        guard frames > 0 else { return }
+        guard UInt64(frames) <= (UInt64(UInt32.max) - 36 - UInt64(byteCount)) / 2 else {
+            throw Self.sizeLimitError
+        }
+        let silence = Data(repeating: 0, count: 32_000)
+        var remaining = frames
+        while remaining > 0 {
+            let count = min(16_000, remaining)
+            try appendPCM(silence.prefix(Int(count) * 2))
+            remaining -= count
+        }
+    }
+
+    private func appendPCM(_ data: Data) throws {
+        guard !closed else { throw CaptureError.message("录音文件已经关闭。") }
+        let bytes = UInt64(data.count)
+        guard UInt64(byteCount) + bytes <= UInt64(UInt32.max) - 36 else {
+            throw Self.sizeLimitError
+        }
+        try handle.write(contentsOf: data)
         byteCount += UInt32(bytes)
         if byteCount - lastCheckpointBytes >= 64_000 { try checkpoint() }
     }
@@ -603,7 +884,33 @@ private final class PCM16WaveWriter {
         closed = true
     }
 
+    var isEmpty: Bool {
+        guard initialByteCount == 0, byteCount == 0,
+              let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
+        return size <= 44
+    }
+
+    func rollbackToInitial() throws {
+        if initialByteCount == 0 {
+            if !closed { try? handle.close(); closed = true }
+            try FileManager.default.removeItem(at: url)
+        } else if !closed {
+            try handle.truncate(atOffset: 44 + UInt64(initialByteCount))
+            byteCount = initialByteCount
+            try close()
+        }
+    }
+
     deinit { if !closed { try? close() } }
+
+    private static var sizeLimitError: CaptureError {
+        .message("单次录音超过 WAV 文件大小上限，请开始新的会议。")
+    }
+
+    private static func invalidArchive(_ url: URL) -> CaptureError {
+        .message(tr("无法继续录音：\(url.lastPathComponent) 不是有效的 16 kHz 单声道 PCM16 WAV 文件。",
+                    "Cannot resume recording: \(url.lastPathComponent) is not a valid 16 kHz mono PCM16 WAV file."))
+    }
 
     private static func header(dataBytes: UInt32) -> Data {
         var data = Data()

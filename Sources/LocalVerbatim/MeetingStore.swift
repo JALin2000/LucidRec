@@ -12,6 +12,7 @@ final class MeetingStore: ObservableObject {
     @Published var recordingID: String?
     @Published var elapsed: Double = 0
     @Published var starting = false
+    @Published private(set) var activeCaptureSources: CaptureSourceMode?
     @Published var stopping = false
     @Published var errorMessage: String?
     @Published var query = ""
@@ -51,6 +52,7 @@ final class MeetingStore: ObservableObject {
     private var visibleTranscript: VisibleTranscript?
     private var timer: Timer?
     private var startTime: Date?
+    private var recordingBaseDuration: Double = 0
     private var activity: NSObjectProtocol?
     private var subscriptions: Set<AnyCancellable> = []
     private var players: [AVAudioPlayer] = []
@@ -692,31 +694,92 @@ final class MeetingStore: ObservableObject {
         startTask = nil
     }
 
+    func startNewRecording() async {
+        guard canStart, startTask == nil else { return }
+        newMeeting(inFolder: selected?.folderPath)
+        guard selected?.status == "draft" else { return }
+        await startRecording()
+    }
+
     private func performStartRecording() async {
         guard canStart else { return }
         commitVocabularyDraft()
-        if selected?.status != "draft" { newMeeting(inFolder: selected?.folderPath) }
-        guard let meeting = selected, meeting.status == "draft", let index = meetings.firstIndex(where: { $0.id == meeting.id }) else { return }
+        if selected == nil || selected?.isImported == true { newMeeting(inFolder: selected?.folderPath) }
+        guard let initial = selected, !initial.isImported,
+              let index = meetings.firstIndex(where: { $0.id == initial.id }) else { return }
+        let isResuming = initial.canResumeRecording
+        let previousTranscriptVersion = transcriptVersion
+        let previousElapsed = elapsed
+        let sources = AppSettings.shared.options.captureSources
         starting = true
+        activeCaptureSources = sources
+        defer {
+            starting = false
+            if recordingID == nil {
+                activeCaptureSources = nil
+                recordingBaseDuration = 0
+                engine.setRefinementsPaused(false)
+                kickRefinements()
+            }
+        }
         engine.setRefinementsPaused(true)
         errorMessage = nil
-        elapsed = 0
         stopPlayback()
+
+        var candidate = initial
+        let baseFrame: Int64
         do {
             if AppSettings.shared.options.recordingsPath != nil && !FileManager.default.fileExists(atPath: AppPaths.recordings.path) {
                 throw NSError(domain: "LocalVerbatim.Storage", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("录音库不可用，请检查存储设备。", "The recording library is unavailable. Check the storage device.")])
             }
             try StorageMigration.checkWritable(AppPaths.recordings)
-            guard MeetingFiles.isLibraryDirectory(meeting.folder) else { throw CocoaError(.fileNoSuchFile) }
-            meetings[index].status = "starting"
-            persist(meetings[index])
-            try await capture.start(directory: meeting.folder, microphoneID: AppSettings.shared.options.microphoneID) { [weak self] chunk in
-                self?.receivedChunk(chunk, meetingID: meeting.id)
+            guard MeetingFiles.isLibraryDirectory(initial.folder) else { throw CocoaError(.fileNoSuchFile) }
+            if isResuming {
+                if initial.status == "recovered" { candidate = try RecordingRecovery.recover(initial) }
+                baseFrame = existingArchiveFrameCount(in: initial.folder)
+                if let run = candidate.refinement, run.state == "complete" || !run.segments.isEmpty {
+                    var history = candidate.refinementHistory ?? []
+                    if !history.contains(where: { $0.id == run.id }) { history.append(run) }
+                    candidate.refinementHistory = history
+                }
+                candidate.refinement = nil
+                let existingSources = candidate.captureSources ?? archivedCaptureSources(in: initial.folder)
+                candidate.captureSources = existingSources.union(sources)
+                if baseFrame > 0 {
+                    candidate.takeBoundaries = Array(Set((candidate.takeBoundaries ?? []).filter { $0 > 0 } + [baseFrame])).sorted()
+                }
+            } else {
+                baseFrame = 0
+                candidate.captureSources = sources
             }
-            recordingID = meeting.id
+        } catch {
+            errorMessage = Self.captureMessage(error.localizedDescription)
+            return
+        }
+
+        candidate.status = "starting"
+        guard persist(candidate) else { return }
+        meetings[index] = candidate
+        if isResuming {
+            transcriptVersion = "original"
+            if let run = initial.refinement {
+                planningTasks.removeValue(forKey: initial.id)?.cancel()
+                planningAttempts.removeValue(forKey: initial.id)
+                engine.cancelRefinement(meetingID: initial.id, runID: run.id, interruptActive: true)
+            }
+        }
+        recordingBaseDuration = Double(baseFrame) / 16_000
+        elapsed = recordingBaseDuration
+
+        do {
+            try await capture.start(directory: initial.folder, microphoneID: AppSettings.shared.options.microphoneID,
+                                    sources: sources, resumeAtFrame: isResuming ? baseFrame : nil) { [weak self] chunk in
+                self?.receivedChunk(chunk, meetingID: initial.id)
+            }
+            recordingID = initial.id
             let started = Date()
             startTime = started
-            meetings[index].recordingStartedAt = started
+            if meetings[index].recordingStartedAt == nil { meetings[index].recordingStartedAt = started }
             meetings[index].status = "recording"
             rememberHints(meetings[index])
             persist(meetings[index])
@@ -724,21 +787,64 @@ final class MeetingStore: ObservableObject {
             timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
                 Task { @MainActor in
                     guard let self, let startTime = self.startTime else { return }
-                    self.elapsed = Date().timeIntervalSince(startTime)
+                    self.elapsed = self.recordingBaseDuration + Date().timeIntervalSince(startTime)
                 }
             }
             onRecordingStarted?()
-            if !shuttingDown && modelManager.available { engine.start() }
+            if !shuttingDown && modelManager.available {
+                if meetings[index].outstanding.isEmpty { engine.start() }
+                else { enqueueOriginal(meetings[index]) }
+            }
         } catch {
             errorMessage = error is CancellationError ? nil : Self.captureMessage(error.localizedDescription)
-            let containsAudio = ["microphone", "system"].contains {
-                FileManager.default.fileExists(atPath: meeting.folder.appendingPathComponent("\($0).wav").path)
+            let currentFrames = existingArchiveFrameCount(in: initial.folder)
+            if currentFrames > baseFrame {
+                meetings[index].status = "recovered"
+                meetings[index].duration = max(meetings[index].duration, Double(currentFrames) / 16_000)
+            } else if isResuming {
+                var restored = initial
+                // Original ASR can finish earlier jobs while capture is starting.
+                restored.completedIDs = meetings[index].completedIDs
+                restored.segments = meetings[index].segments
+                restored.peakMemoryGB = meetings[index].peakMemoryGB
+                if var run = restored.refinement, ["planning", "running"].contains(run.state) {
+                    run.state = run.chunks.isEmpty ? "waiting" : "queued"
+                    restored.refinement = run
+                }
+                if restored.status == "processing", restored.completedIDs != initial.completedIDs, restored.outstanding.isEmpty {
+                    restored.status = "complete"
+                }
+                meetings[index] = restored
+                if selectedID == initial.id { transcriptVersion = previousTranscriptVersion }
+                elapsed = previousElapsed
+            } else {
+                meetings[index].status = "draft"
+                meetings[index].captureSources = nil
             }
-            meetings[index].status = containsAudio ? "recovered" : "draft"
             persist(meetings[index])
-            engine.setRefinementsPaused(false)
         }
-        starting = false
+    }
+
+    private func archiveFrameCount(for source: String, in folder: URL) -> Int64? {
+        let file = folder.appendingPathComponent("\(source).wav")
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attributes[.type] as? FileAttributeType == .typeRegular,
+              let bytes = (attributes[.size] as? NSNumber)?.int64Value, bytes >= 44 else { return nil }
+        return (bytes - 44) / 2
+    }
+
+    private func existingArchiveFrameCount(in folder: URL) -> Int64 {
+        CaptureSourceMode.both.sources.compactMap { archiveFrameCount(for: $0, in: folder) }.max() ?? 0
+    }
+
+    private func archivedCaptureSources(in folder: URL) -> CaptureSourceMode {
+        let sources = CaptureSourceMode.both.sources.filter { archiveFrameCount(for: $0, in: folder) != nil }
+        return CaptureSourceMode.allCases.first { $0.sources == sources } ?? .both
+    }
+
+    private func recordingArchiveDuration(for meeting: Meeting) -> Double {
+        let frames = meeting.audioSources.compactMap { archiveFrameCount(for: $0, in: meeting.folder) }.max() ?? 0
+        return Double(frames) / 16_000
     }
 
     func stopRecording() async {
@@ -762,14 +868,8 @@ final class MeetingStore: ObservableObject {
         timer?.invalidate()
         timer = nil
         if let index = meetings.firstIndex(where: { $0.id == id }) {
-            meetings[index].duration = max(elapsed, meetings[index].chunks.map(\.end).max() ?? 0)
-            for source in ["microphone", "system"] {
-                let file = meetings[index].folder.appendingPathComponent("\(source).wav")
-                if let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
-                   let bytes = attributes[.size] as? NSNumber {
-                    meetings[index].duration = max(meetings[index].duration, Double(max(0, bytes.int64Value - 44)) / 32_000)
-                }
-            }
+            let archiveDuration = recordingArchiveDuration(for: meetings[index])
+            meetings[index].duration = max(elapsed, meetings[index].chunks.map(\.end).max() ?? 0, archiveDuration)
             meetings[index].status = meetings[index].outstanding.isEmpty ? "complete" : "processing"
             meetings[index].peakMemoryGB = engine.peakGB
             rememberHints(meetings[index])
@@ -782,7 +882,9 @@ final class MeetingStore: ObservableObject {
         if let activity { ProcessInfo.processInfo.endActivity(activity) }
         activity = nil
         recordingID = nil
+        activeCaptureSources = nil
         startTime = nil
+        recordingBaseDuration = 0
         stopping = false
         organizePendingFolders()
         onRecordingStopped?()
@@ -817,7 +919,9 @@ final class MeetingStore: ObservableObject {
                                                                   previousSegments: meeting.segments))
         meetings[index].completedIDs.append(job.chunk.id)
         meetings[index].peakMemoryGB = max(meetings[index].peakMemoryGB ?? 0, engine.peakGB)
-        if meetings[index].status != "recording" && meetings[index].outstanding.isEmpty { meetings[index].status = "complete" }
+        if !["starting", "recording"].contains(meetings[index].status) && meetings[index].outstanding.isEmpty {
+            meetings[index].status = "complete"
+        }
         persist(meetings[index])
         autoExport(meetings[index])
         if meetings[index].status == "complete" && meetings[index].refinement == nil && meetings[index].autoRefineRequested != true { onTranscriptReady?() }
@@ -827,7 +931,7 @@ final class MeetingStore: ObservableObject {
     func retrySelected() {
         guard !switchingModel else { return }
         guard modelManager.available else { showSetup = true; return }
-        guard var meeting = selected else { return }
+        guard var meeting = selected, meeting.status != "starting" else { return }
         errorMessage = nil
         if meeting.id != recordingID {
             do {
@@ -934,7 +1038,7 @@ final class MeetingStore: ObservableObject {
     }
 
     private func play(from startSeconds: Double, to endSeconds: Double?, segmentID: String?, focusSource: String?) {
-        guard let meeting = selected, meeting.id != recordingID else { return }
+        guard let meeting = selected, meeting.status != "starting", meeting.id != recordingID else { return }
         stopPlayback()
         for source in meeting.audioSources {
             let url = meeting.folder.appendingPathComponent("\(source).wav")
@@ -1152,8 +1256,14 @@ final class MeetingStore: ObservableObject {
 
     private func planRefinement(meetingID: String, runID: String) {
         guard let index = meetings.firstIndex(where: { $0.id == meetingID }), meetings[index].refinement?.id == runID else { return }
-        let folder = meetings[index].folder
-        let sources = meetings[index].audioSources
+        let meeting = meetings[index]
+        let folder = meeting.folder
+        // A crash during startup can leave the source union on disk before
+        // the backend has created a newly enabled archive.
+        let savedSources = meeting.audioSources.filter {
+            FileManager.default.fileExists(atPath: folder.appendingPathComponent("\($0).wav").path)
+        }
+        let sources = meeting.takeBoundaries != nil && !savedSources.isEmpty ? savedSources : meeting.audioSources
         do {
             let snapshot = MeetingFiles.snapshot(in: folder)
             if !FileManager.default.fileExists(atPath: snapshot.path) {

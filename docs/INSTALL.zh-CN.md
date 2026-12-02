@@ -8,7 +8,7 @@
 
 应用和一个模型合计建议预留至少 6 GB，另留下载工作文件和录音所需空间。独立安装包内含 Python 运行时，使用时不需要开发工具或账号。
 
-[GitHub v0.6.0 发布页](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.0)提供澄录（LucidRec）预览安装包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
+[GitHub v0.6.1 发布页](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1)提供澄录（LucidRec）预览安装包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
 
 ## 安装预览版 DMG
 

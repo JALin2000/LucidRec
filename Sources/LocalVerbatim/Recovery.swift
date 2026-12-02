@@ -29,6 +29,7 @@ enum RecordingRecovery {
         var positions = Dictionary(uniqueKeysWithValues: recovered.chunks.enumerated().map { ($0.element.id, $0.offset) })
         let completed = Set(meeting.completedIDs)
         var archiveDuration: Double?
+        let boundaries = Array(Set((meeting.takeBoundaries ?? []).filter { $0 > 0 })).sorted()
 
         for source in meeting.audioSources {
             let archiveURL = folder.appendingPathComponent("\(source).wav")
@@ -36,8 +37,6 @@ enum RecordingRecovery {
             let archive = try RecoveryWaveArchive(url: archiveURL)
             defer { archive.close() }
             archiveDuration = max(archiveDuration ?? 0, Double(archive.frameCount) / Double(sampleRate))
-            var start: Int64 = 0
-            var lastFullEnd: Int64 = 0
 
             func restoreWindow(start: Int64, count: Int64) throws {
                 let id = "\(source)-\(start)"
@@ -96,35 +95,40 @@ enum RecordingRecovery {
                 }
             }
 
-            while start + windowFrames <= archive.frameCount {
-                let data = try archive.readFrames(start: start, count: Int(windowFrames))
-                let boundary = AudioWindowing.boundary(pcm16: data)
-                var count = Int64(boundary.frames)
-                var advance = Int64(boundary.advance)
-                // Existing metadata remains authoritative for recordings made
-                // with an earlier fixed-window version. Never shift completed
-                // jobs onto a new segmentation scheme during recovery.
-                if let position = positions["\(source)-\(start)"] {
-                    let existing = recovered.chunks[position]
-                    let existingCount = Int64((existing.end * Double(sampleRate)).rounded()) - start
-                    if existingCount > 0 && existingCount <= windowFrames && existingCount != count {
-                        count = existingCount
-                        advance = max(1, count - Int64(AudioWindowing.defaultOverlap))
+            let endpoints = [0] + boundaries.prefix { $0 < archive.frameCount } + [archive.frameCount]
+            for (rangeStart, rangeEnd) in zip(endpoints, endpoints.dropFirst()) {
+                var start = rangeStart
+                var lastFullEnd = rangeStart
+                while start + windowFrames <= rangeEnd {
+                    let data = try archive.readFrames(start: start, count: Int(windowFrames))
+                    let boundary = AudioWindowing.boundary(pcm16: data)
+                    var count = Int64(boundary.frames)
+                    var advance = Int64(boundary.advance)
+                    // Existing metadata remains authoritative for recordings made
+                    // with an earlier fixed-window version. Never shift completed
+                    // jobs onto a new segmentation scheme during recovery.
+                    if let position = positions["\(source)-\(start)"] {
+                        let existing = recovered.chunks[position]
+                        let existingCount = Int64((existing.end * Double(sampleRate)).rounded()) - start
+                        if existingCount > 0 && existingCount <= windowFrames && existingCount != count {
+                            count = existingCount
+                            advance = max(1, count - Int64(AudioWindowing.defaultOverlap))
+                        }
+                        if let next = recovered.chunks.filter({ $0.source == source })
+                            .map({ Int64(($0.start * Double(sampleRate)).rounded()) })
+                            .filter({ $0 > start && $0 <= min(rangeEnd, start + count) }).min() {
+                            advance = next - start
+                        }
                     }
-                    if let next = recovered.chunks.filter({ $0.source == source })
-                        .map({ Int64(($0.start * Double(sampleRate)).rounded()) })
-                        .filter({ $0 > start && $0 <= start + count }).min() {
-                        advance = next - start
-                    }
+                    try restoreWindow(start: start, count: count)
+                    lastFullEnd = start + count
+                    start += advance
                 }
-                try restoreWindow(start: start, count: count)
-                lastFullEnd = start + count
-                start += advance
-            }
-            // Match CaptureTrack exactly: do not create an overlap-only tail
-            // when the archive ends precisely at a full window boundary.
-            if archive.frameCount > lastFullEnd && archive.frameCount > start {
-                try restoreWindow(start: start, count: archive.frameCount - start)
+                // Match CaptureTrack exactly: do not create an overlap-only tail
+                // when the archive ends precisely at a full window boundary.
+                if rangeEnd > lastFullEnd && rangeEnd > start {
+                    try restoreWindow(start: start, count: rangeEnd - start)
+                }
             }
         }
         if let archiveDuration { recovered.duration = archiveDuration }

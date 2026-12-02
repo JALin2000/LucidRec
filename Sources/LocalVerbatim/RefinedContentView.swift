@@ -357,12 +357,20 @@ struct RefinedContentView: View {
                                          horizontal: horizontal, vertical: vertical)
     }
 
+    private var activeSources: CaptureSourceMode {
+        if (store.recording || store.starting), let active = store.activeCaptureSources {
+            return active
+        }
+        return settings.options.captureSources
+    }
+
     private var recordingCard: some View {
         let imported = store.selected?.isImported == true && !store.recording && !store.starting
         let compact = !store.recording && !store.starting && (imported || (store.selected?.duration ?? 0) > 0)
         return VStack(alignment: .leading, spacing: compact ? 9 : 12) {
             transportStatus(imported: imported)
-            RefinedAudioMetersView(capture: capture, recording: store.recording, showMeters: !imported, compact: compact)
+            RefinedAudioMetersView(capture: capture, recording: store.recording, sources: activeSources,
+                                   showMeters: !imported, compact: compact)
             transportControls(imported: imported)
             transportProgress
             Rectangle().fill(AppPalette.hairline).frame(height: 1)
@@ -412,45 +420,83 @@ struct RefinedContentView: View {
 
     private func transportSubtitle(imported: Bool) -> String {
         if imported { return store.selected?.importedAudioFilename ?? "" }
-        if store.recording {
-            return tr("麦克风与电脑声音正在同步录制并保存", "Both audio sources are being recorded and saved")
+        let capturing = store.recording || store.starting
+        if !capturing, let meeting = store.selected, meeting.canResumeRecording {
+            return tr("继续录制此会议：", "Resume this meeting: ") + activeSources.label
         }
-        if (store.selected?.duration ?? 0) > 0 {
-            return tr("可回放录音或运行二次识别", "Play the recording or run a second pass")
+        switch activeSources {
+        case .both:
+            return capturing
+                ? tr("麦克风与电脑声音正在同步录制并保存", "Both audio sources are being recorded and saved")
+                : tr("同时收录麦克风与电脑声音", "Capture your microphone and system audio together")
+        case .microphone:
+            return tr("仅录制你的麦克风", capturing ? "Recording your microphone only" : "Capture your microphone only")
+        case .system:
+            return tr("仅录制电脑播放的声音", capturing ? "Recording computer audio only" : "Capture computer audio only")
         }
-        return tr("同时收录麦克风与电脑声音", "Capture your microphone and system audio together")
     }
 
     private func transportControls(imported: Bool) -> some View {
-        HStack(spacing: 9) {
-            if store.recording {
-                Button { Task { await store.stopRecording() } } label: {
-                    Label(store.stopping ? tr("正在保存…", "Saving…") : tr("结束录音", "Stop recording"),
-                          systemImage: "stop.fill").fixedSize()
+        let recordingControls = HStack(spacing: 9) {
+            if !imported {
+                recordingTransportButton
+                Picker(tr("录音来源", "Recording sources"), selection: settings.binding(\.captureSources)) {
+                    ForEach(CaptureSourceMode.allCases, id: \.self) { mode in
+                        Text(mode.shortLabel).tag(mode)
+                    }
                 }
-                .buttonStyle(transportButton(recording: true))
-                .disabled(store.stopping)
-            } else if !imported {
-                Button { Task { await store.startRecording() } } label: {
-                    Label(store.starting ? tr("正在准备…", "Preparing…") : tr("开始录音", "Start recording"),
-                          systemImage: "record.circle").fixedSize()
-                }
-                .buttonStyle(transportButton(recording: false))
-                .disabled(!store.canStart)
+                .id(settings.options.interfaceLanguage)
+                .labelsHidden().pickerStyle(.segmented).tint(AppPalette.accentAction).fixedSize()
+                .disabled(store.recording || store.starting || store.diagnostics.running)
             }
-            Spacer(minLength: 0)
-            if !store.recording && (store.selected?.duration ?? 0) > 0 {
-                Button { store.playing ? store.stopPlayback() : store.play() } label: {
-                    Label(store.playing ? tr("停止回放", "Stop playback") : tr("回放录音", "Play recording"),
-                          systemImage: store.playing ? "stop.fill" : "play.fill").fixedSize()
-                }
-                .buttonStyle(RefinedCapsuleButtonStyle(fill: store.playing ? AppPalette.accentAction : AppPalette.cardSubtle,
-                                                       foreground: store.playing ? .white : .secondary,
-                                                       hoverFill: store.playing ? AppPalette.accentAction.opacity(0.85) : AppPalette.card,
-                                                       border: AppPalette.hairline))
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 9) {
+                recordingControls
+                Spacer(minLength: 0)
+                playbackTransportButton
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                recordingControls
+                playbackTransportButton
             }
         }
         .uiFont(12, weight: .medium)
+    }
+
+    @ViewBuilder
+    private var recordingTransportButton: some View {
+        if store.recording {
+            Button { Task { await store.stopRecording() } } label: {
+                Label(store.stopping ? tr("正在保存…", "Saving…") : tr("结束录音", "Stop recording"),
+                      systemImage: "stop.fill").fixedSize()
+            }
+            .buttonStyle(transportButton(recording: true))
+            .disabled(store.stopping)
+        } else {
+            let title = store.starting ? tr("正在准备…", "Preparing…")
+                : store.selected?.canResumeRecording == true ? tr("继续录音", "Resume recording")
+                : tr("开始录音", "Start recording")
+            Button { Task { await store.startRecording() } } label: {
+                Label(title, systemImage: "record.circle").fixedSize()
+            }
+            .buttonStyle(transportButton(recording: false))
+            .disabled(!store.canStart)
+        }
+    }
+
+    @ViewBuilder
+    private var playbackTransportButton: some View {
+        if !store.recording && (store.selected?.duration ?? 0) > 0 {
+            Button { store.playing ? store.stopPlayback() : store.play() } label: {
+                Label(store.playing ? tr("停止回放", "Stop playback") : tr("回放录音", "Play recording"),
+                      systemImage: store.playing ? "stop.fill" : "play.fill").fixedSize()
+            }
+            .buttonStyle(RefinedCapsuleButtonStyle(fill: store.playing ? AppPalette.accentAction : AppPalette.cardSubtle,
+                                                   foreground: store.playing ? .white : .secondary,
+                                                   hoverFill: store.playing ? AppPalette.accentAction.opacity(0.85) : AppPalette.card,
+                                                   border: AppPalette.hairline))
+        }
     }
 
     @ViewBuilder
@@ -497,7 +543,7 @@ struct RefinedContentView: View {
                         Picker(tr("常用术语模板", "Term template"),
                                selection: Binding(get: { store.selected?.templateID ?? "" }, set: store.applyTemplate)) {
                             Text(tr("当前会议设置", "Current meeting settings")).tag("")
-                            ForEach(store.preferences.templates) { template in Text(template.name).tag(template.id) }
+                            ForEach(store.preferences.templates) { template in Text(template.displayName).tag(template.id) }
                         }
                         .id(settings.popupPickerID)
                         .labelsHidden()
@@ -643,33 +689,40 @@ struct RefinedContentView: View {
             Picker(tr("逐字稿版本", "Transcript version"), selection: $store.transcriptVersion) {
                 Text(tr("原始逐字稿", "Original transcript")).tag("original")
                 Text(tr("二次识别", "Second pass")).tag("refined")
-            }.labelsHidden().pickerStyle(.segmented).tint(AppPalette.accentAction).fixedSize(horizontal: true, vertical: false)
-        } else {
-            // Keep choices inside the window instead of creating an AppKit
-            // tracking menu that can float above another application.
-            VStack(alignment: .leading, spacing: 0) {
-                Button { showTranscriptVersions.toggle() } label: {
-                    HStack(spacing: 10) {
-                        Text(transcriptVersionTitle(store.transcriptVersion)).frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: showTranscriptVersions ? "chevron.up" : "chevron.down").accessibilityHidden(true)
-                    }.padding(.horizontal, 11).frame(minHeight: 32).contentShape(Rectangle())
-                }.buttonStyle(.plain)
-                    .accessibilityLabel(tr("逐字稿版本：", "Transcript version: ") + transcriptVersionTitle(store.transcriptVersion))
-                    .accessibilityValue(showTranscriptVersions ? tr("已展开", "Expanded") : tr("已收起", "Collapsed"))
-                if showTranscriptVersions {
-                    Rectangle().fill(AppPalette.hairline).frame(height: 1).padding(.horizontal, 8)
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 0) {
-                            transcriptVersionOption("original")
-                            transcriptVersionOption("refined")
-                            ForEach(history.reversed()) { run in transcriptVersionOption(Meeting.historyVersion(run)) }
-                        }.padding(.vertical, 4)
-                    }.frame(height: min(CGFloat(history.count + 2) * 36 + 8, 200))
-                }
             }
+            .id(settings.options.interfaceLanguage)
+            .labelsHidden().pickerStyle(.segmented).tint(AppPalette.accentAction).fixedSize(horizontal: true, vertical: false)
+        } else {
+            Button { showTranscriptVersions.toggle() } label: {
+                HStack(spacing: 10) {
+                    Text(transcriptVersionTitle(store.transcriptVersion))
+                        .lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    Image(systemName: "chevron.up.chevron.down").uiFont(8, weight: .semibold)
+                        .foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                .padding(.horizontal, 11).frame(minHeight: 32).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(tr("逐字稿版本：", "Transcript version: ") + transcriptVersionTitle(store.transcriptVersion))
+            .accessibilityValue(showTranscriptVersions ? tr("已展开", "Expanded") : tr("已收起", "Collapsed"))
             .uiFont(12)
             .refinedSurface(AppPalette.card, radius: 8)
             .frame(minWidth: 250, idealWidth: 370, maxWidth: 470)
+            .popover(isPresented: $showTranscriptVersions, arrowEdge: .bottom) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 2) {
+                        transcriptVersionOption("original")
+                        transcriptVersionOption("refined")
+                        ForEach(history.reversed()) { run in transcriptVersionOption(Meeting.historyVersion(run)) }
+                    }
+                    .padding(6)
+                }
+                .uiFont(12)
+                .frame(minWidth: 280, idealWidth: 360, maxWidth: 440)
+                .frame(height: min(CGFloat(history.count + 2) * 34 + 12, 240))
+                .environment(\.locale, settings.locale)
+                .preferredColorScheme(settings.colorScheme)
+            }
         }
     }
 
@@ -733,7 +786,7 @@ struct RefinedContentView: View {
                             .help(tr("开始录音", "Start recording"))
                             .accessibilityLabel(tr("开始录音快捷键：", "Start recording shortcut: ") + settings.options.startShortcut.display)
                     }
-                    RefinedBadge(title: tr("麦克风 + 系统声音", "Microphone + System audio"), icon: "waveform")
+                    RefinedBadge(title: activeSources.label, icon: "waveform")
                     RefinedBadge(title: tr("无需会议机器人", "No meeting bot"), icon: "person.crop.circle.badge.checkmark")
                 }
                 .padding(.top, 3)
@@ -870,6 +923,7 @@ private struct RefinedAudioMetersView: View {
     @Environment(\.locale) private var locale
     @ObservedObject var capture: AudioCapture
     let recording: Bool
+    let sources: CaptureSourceMode
     let showMeters: Bool
     let compact: Bool
 
@@ -878,9 +932,11 @@ private struct RefinedAudioMetersView: View {
         if showMeters {
             HStack(spacing: 8) {
                 RefinedLevelMeter(title: tr("我的麦克风", "My microphone"), icon: "mic.fill",
-                                  level: capture.micLevel, active: recording, color: AppPalette.accent, compact: compact)
+                                  level: capture.micLevel, active: recording, enabled: sources.includesMicrophone,
+                                  color: AppPalette.accent, compact: compact)
                 RefinedLevelMeter(title: tr("电脑声音", "System audio"), icon: "speaker.wave.2.fill",
-                                  level: capture.systemLevel, active: recording, color: AppPalette.participantAccent, compact: compact)
+                                  level: capture.systemLevel, active: recording, enabled: sources.includesSystem,
+                                  color: AppPalette.participantAccent, compact: compact)
             }
         }
         if let warning = capture.warning, recording {
@@ -1027,32 +1083,41 @@ private struct RefinedLevelMeter: View {
     let icon: String
     let level: Double
     let active: Bool
+    let enabled: Bool
     let color: Color
     let compact: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let signal = active ? max(0, min(level, 1)) : 0
+        let signal = active && enabled ? max(0, min(level, 1)) : 0
         let litColor = signal > 0.9 ? AppPalette.recording : signal > 0.75 ? AppPalette.warning : color
+        let off = tr("未启用", "Off")
         HStack(spacing: 6) {
             Image(systemName: icon).foregroundStyle(color).accessibilityHidden(true)
             Text(title).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 3)
-            HStack(spacing: 2.5) {
-                ForEach(0..<22) { index in
-                    Capsule().fill(Double(index) / 22 < signal ? litColor : color.opacity(0.16))
-                        .frame(width: 3.5, height: (compact ? 5 : 8) + CGFloat(index % 5) * 1.5)
+            if enabled {
+                HStack(spacing: 2.5) {
+                    ForEach(0..<22) { index in
+                        Capsule().fill(Double(index) / 22 < signal ? litColor : color.opacity(0.16))
+                            .frame(width: 3.5, height: (compact ? 5 : 8) + CGFloat(index % 5) * 1.5)
+                    }
                 }
+                .accessibilityHidden(true)
+            } else {
+                Text(off).foregroundStyle(.secondary).fixedSize()
+                    .padding(.horizontal, 6)
+                    .background(AppPalette.hairline, in: Capsule())
             }
-            .accessibilityHidden(true)
         }
         .uiFont(11, weight: .medium)
         .padding(.horizontal, 9).padding(.vertical, compact ? 6 : 9)
         .refinedSurface(AppPalette.cardSubtle, radius: 8, border: .clear)
+        .opacity(enabled ? 1 : 0.45)
         .animation(reduceMotion ? nil : .easeOut(duration: 0.08), value: signal)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(signal.formatted(.percent.precision(.fractionLength(0))))
+        .accessibilityValue(enabled ? signal.formatted(.percent.precision(.fractionLength(0))) : off)
     }
 }
 

@@ -87,6 +87,7 @@ struct UserOptions: Codable, Equatable {
     var showShortcut = Shortcut.show
     var shortcutsEnabled = true
     var microphoneID = ""
+    var captureSources: CaptureSourceMode = .both
     var defaultLanguage = ""
     var autoRefine = true
     var startSound = false
@@ -97,7 +98,7 @@ struct UserOptions: Codable, Equatable {
     var closeHintShown = false
     var onboardingComplete = false
 
-    enum CodingKeys: String, CodingKey { case interfaceLanguage, appearance, textSize, interfaceTextSize, modelVariant, modelDownloadSource, useForcedAligner, reduceFillers, recordingsPath, modelCachePath, recordingBadge, hideDockForHotkeys, startShortcut, stopShortcut, showShortcut, shortcutsEnabled, microphoneID, defaultLanguage, autoRefine, startSound, stopSound, completionNotifications, idleUnloadMinutes, memoryLimitPercent, closeHintShown, onboardingComplete }
+    enum CodingKeys: String, CodingKey { case interfaceLanguage, appearance, textSize, interfaceTextSize, modelVariant, modelDownloadSource, useForcedAligner, reduceFillers, recordingsPath, modelCachePath, recordingBadge, hideDockForHotkeys, startShortcut, stopShortcut, showShortcut, shortcutsEnabled, microphoneID, captureSources, defaultLanguage, autoRefine, startSound, stopSound, completionNotifications, idleUnloadMinutes, memoryLimitPercent, closeHintShown, onboardingComplete }
     init() {}
     init(from decoder: Decoder) throws {
         self.init()
@@ -125,6 +126,9 @@ struct UserOptions: Codable, Equatable {
         showShortcut = try values.decodeIfPresent(Shortcut.self, forKey: .showShortcut) ?? showShortcut
         shortcutsEnabled = try values.decodeIfPresent(Bool.self, forKey: .shortcutsEnabled) ?? shortcutsEnabled
         microphoneID = try values.decodeIfPresent(String.self, forKey: .microphoneID) ?? microphoneID
+        if let raw = try values.decodeIfPresent(String.self, forKey: .captureSources), let mode = CaptureSourceMode(rawValue: raw) {
+            captureSources = mode
+        }
         defaultLanguage = try values.decodeIfPresent(String.self, forKey: .defaultLanguage) ?? defaultLanguage
         autoRefine = try values.decodeIfPresent(Bool.self, forKey: .autoRefine) ?? autoRefine
         startSound = try values.decodeIfPresent(Bool.self, forKey: .startSound) ?? startSound

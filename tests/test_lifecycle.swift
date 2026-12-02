@@ -67,7 +67,9 @@ final class AudioCapture: ObservableObject {
     @Published var isRecording = false
     let startGate = TestGate()
     let stopGate = TestGate()
+    var failStartBeforeCreatingArchive = false
     var failStartAfterCreatingArchive = false
+    var failResumeBeforeLiveAudio = false
     var startCalls = 0
     var stopCalls = 0
     var archiveStopTail = false
@@ -76,21 +78,56 @@ final class AudioCapture: ObservableObject {
     private var stopping = false
     private var callback: ((AudioChunk) -> Void)?
     private var directory: URL?
+    private var sources: CaptureSourceMode = .both
+    private var baseFrame: Int64 = 0
 
-    func start(directory: URL, microphoneID: String = "", onChunk: @escaping (AudioChunk) -> Void) async throws {
+    func start(directory: URL, microphoneID: String = "", sources: CaptureSourceMode = .both,
+               includeOwnAudio: Bool = false, resumeAtFrame: Int64? = nil,
+               onChunk: @escaping (AudioChunk) -> Void) async throws {
         startCalls += 1
         directories.append(directory)
         self.directory = directory
+        self.sources = sources
+        baseFrame = resumeAtFrame ?? 0
         callback = onChunk
         drained = false
+        if failStartBeforeCreatingArchive { throw MockFailure.captureStart }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        // Deliberately overwrite if the Store supplies an old directory: the
-        // failure-retry test must catch that unsafe lifecycle decision.
-        try fixtureWave(marker: UInt8(startCalls)).write(to: directory.appendingPathComponent("microphone.wav"))
-        try fixtureWave(marker: UInt8(startCalls)).write(to: directory.appendingPathComponent("system.wav"))
+        var snapshots: [(URL, Data?)] = []
+        for source in sources.sources {
+            let url = directory.appendingPathComponent("\(source).wav")
+            let original = resumeAtFrame == nil ? nil : try existingArchive(at: url)
+            snapshots.append((url, original))
+            let pcm = alignedPCM(original, to: baseFrame)
+            try fixtureWave(samples: pcm).write(to: url, options: original == nil ? .withoutOverwriting : .atomic)
+        }
         await startGate.wait()
+        if resumeAtFrame != nil && failResumeBeforeLiveAudio {
+            for (url, original) in snapshots {
+                if let original { try original.write(to: url, options: .atomic) }
+                else { try FileManager.default.removeItem(at: url) }
+            }
+            throw MockFailure.captureStart
+        }
+        for (url, original) in snapshots {
+            var pcm = alignedPCM(original, to: baseFrame)
+            pcm.append(Data(repeating: UInt8(startCalls), count: 32_000))
+            try fixtureWave(samples: pcm).write(to: url, options: .atomic)
+        }
         if failStartAfterCreatingArchive { throw MockFailure.captureStart }
         isRecording = true
+    }
+
+    private func existingArchive(at url: URL) throws -> Data? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return try Data(contentsOf: url)
+    }
+
+    private func alignedPCM(_ archive: Data?, to frame: Int64) -> Data {
+        var pcm = archive.map { Data($0.dropFirst(44)) } ?? Data()
+        let gap = Int(frame) * 2 - pcm.count
+        if gap > 0 { pcm.append(Data(repeating: 0, count: gap)) }
+        return pcm
     }
 
     func cancelPendingStart() {}
@@ -101,9 +138,19 @@ final class AudioCapture: ObservableObject {
         guard !stopping else { return }
         stopping = true
         await stopGate.wait()
-        if let directory {
-            let tailIndex = archiveStopTail ? (try! Data(contentsOf: directory.appendingPathComponent("microphone.wav")).count - 44) / 32_000 : 0
-            try! emitChunk(source: "microphone", index: tailIndex, marker: 7, appendToArchive: archiveStopTail)
+        if let directory, let source = sources.sources.first {
+            let archive = directory.appendingPathComponent("\(source).wav")
+            let tailFrame = archiveStopTail ? Int64((try! Data(contentsOf: archive).count - 44) / 2) : baseFrame
+            let marker = archiveStopTail ? 7 : UInt8(startCalls)
+            try! emitChunk(source: source, frame: tailFrame, marker: marker, appendToArchive: archiveStopTail)
+            if baseFrame > 0 {
+                let urls = CaptureSourceMode.both.sources.map { directory.appendingPathComponent("\($0).wav") }
+                let archives = urls.compactMap { url in (try! existingArchive(at: url)).map { (url, $0) } }
+                let finalFrame = Int64((archives.map { $0.1.count }.max()! - 44) / 2)
+                for (url, data) in archives where data.count < Int(finalFrame) * 2 + 44 {
+                    try! fixtureWave(samples: alignedPCM(data, to: finalFrame)).write(to: url, options: .atomic)
+                }
+            }
         }
         drained = true
         isRecording = false
@@ -111,20 +158,25 @@ final class AudioCapture: ObservableObject {
     }
 
     func emitChunk(source: String, index: Int, marker: UInt8, appendToArchive: Bool = true) throws {
+        try emitChunk(source: source, frame: Int64(index) * 16_000, marker: marker, appendToArchive: appendToArchive)
+    }
+
+    private func emitChunk(source: String, frame: Int64, marker: UInt8, appendToArchive: Bool) throws {
         guard let directory else { throw CheckFailure(description: "Capture has no recording directory") }
         let chunks = MeetingFiles.chunks(in: directory)
         try FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
-        let id = "\(source)-\(index)"
+        let id = "\(source)-\(frame)"
         let file = chunks.appendingPathComponent("\(id).wav")
         let wave = fixtureWave(marker: marker)
-        try wave.write(to: file)
+        try wave.write(to: file, options: .withoutOverwriting)
         if appendToArchive {
             let archive = directory.appendingPathComponent("\(source).wav")
             var samples = Data(try Data(contentsOf: archive).dropFirst(44))
             samples.append(contentsOf: wave.dropFirst(44))
             try fixtureWave(samples: samples).write(to: archive, options: .atomic)
         }
-        callback?(AudioChunk(id: id, source: source, start: Double(index), end: Double(index + 1), path: file.path))
+        let start = Double(frame) / 16_000
+        callback?(AudioChunk(id: id, source: source, start: start, end: start + 1, path: file.path))
     }
 }
 
@@ -248,6 +300,12 @@ struct LifecycleChecks {
             case "quit-during-start": try await quitDuringStart()
             case "quit-during-stop": try await quitDuringStop()
             case "failed-start-preserves-audio": try await failedStartPreservesAudio()
+            case "resume-same-meeting": try await resumeSameMeeting()
+            case "resume-switches-sources-and-refines": try await resumeSwitchesSourcesAndRefines()
+            case "resume-failed-start-rolls-back": try await resumeFailedStartRollsBack()
+            case "resume-across-reopen": try await resumeAcrossReopen()
+            case "start-new-from-imported": try await startNewFromImported()
+            case "single-source-recordings": try await singleSourceRecordings()
             case "multiple-stops-during-start": try await multipleStopsDuringStart()
             case "template-inheritance": try await templateInheritance()
             case "import-refinement": try await importRefinement()
@@ -1192,6 +1250,7 @@ struct LifecycleChecks {
     @MainActor
     private static func failedStartPreservesAudio() async throws {
         let store = MeetingStore()
+        store.updateAutoRefine(false)
         store.capture.failStartAfterCreatingArchive = true
         let first = store.selected!
         await store.startRecording()
@@ -1202,10 +1261,255 @@ struct LifecycleChecks {
         let original = try Data(contentsOf: archive)
         store.capture.failStartAfterCreatingArchive = false
         await store.startRecording()
-        try check(store.recordingID != first.id, "Retry reused the failed recording's meeting identity")
-        try check(store.capture.directories.count == 2 && store.capture.directories[0] != store.capture.directories[1], "Retry reused the failed recording's directory")
+        try check(store.recordingID == first.id && store.capture.directories == [first.folder, first.folder],
+                  "Resume did not reuse the recovered meeting")
+        let appended = try Data(contentsOf: archive)
+        try check(appended.count > original.count && appended[44..<original.count] == original.dropFirst(44),
+                  "Resume overwrote audio from the failed start")
+        try check(store.engine.jobs.map(\.chunk.id).contains("microphone-0"), "Recovered original audio was never queued")
+        await store.stopRecording()
+        await store.startNewRecording()
+        try check(store.recordingID != first.id && store.capture.directories.last != first.folder,
+                  "Starting a new recording reused the previous meeting")
         let preserved = try Data(contentsOf: archive)
-        try check(original == preserved, "Retry overwrote audio from the failed start")
+        try check(appended == preserved, "Recording a new meeting modified the previous archive")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func resumeSameMeeting() async throws {
+        try check(AppSettings.shared.update { $0.captureSources = .microphone }, "Could not select microphone capture")
+        let store = MeetingStore()
+        store.updateAutoRefine(false)
+        await store.startRecording()
+        await store.stopRecording()
+        store.engine.complete(store.engine.jobs[0], text: "First take.")
+        let first = store.selected!
+        let archive = first.folder.appendingPathComponent("microphone.wav")
+        let original = try Data(contentsOf: archive)
+        try check(first.canResumeRecording && first.takeBoundaries == nil, "First take has an unexpected resume boundary")
+
+        for take in 2...3 {
+            await store.startRecording()
+            try check(store.recordingID == first.id && store.selected?.folder == first.folder, "Resume changed meeting identity")
+            try check(store.selected?.recordingStartedAt == first.recordingStartedAt, "Resume reset the recording start time")
+            try check(store.elapsed == Double(take - 1), "Elapsed time did not start at the resume boundary")
+            if take == 2 {
+                try await eventually("cumulative recording timer") { store.elapsed > 1 }
+            }
+            await store.stopRecording()
+            try check(store.activeCaptureSources == nil, "Live source mode remained set after stop")
+        }
+        let second = store.engine.jobs.first { $0.chunk.id == "microphone-16000" }!
+        let third = store.engine.jobs.first { $0.chunk.id == "microphone-32000" }!
+        try check(store.engine.jobs.count == 2, "Resume requeued completed audio")
+        store.engine.complete(third, text: "Third take.")
+        store.engine.complete(second, text: "Second take.")
+        let combined = try manifest(first)
+        let combinedAudio = try Data(contentsOf: archive)
+        try check(combined.takeBoundaries == [16_000, 32_000] && combined.duration == 3,
+                  "Saved timeline did not include all three takes")
+        try check(combinedAudio.count == 96_044 && combinedAudio[44..<original.count] == original.dropFirst(44),
+                  "Appended WAV did not preserve first-take samples")
+        try check(combined.ordered.map(\.text) == ["First take.", "Second take.", "Third take."] &&
+                  combined.ordered.map(\.start) == [0, 1, 2], "Transcript lost take order or offsets")
+        for format in ["txt", "md", "srt"] {
+            let exported = try String(contentsOf: MeetingFiles.transcript(in: first.folder, format: format), encoding: .utf8)
+            let positions = combined.ordered.compactMap { exported.range(of: $0.text)?.lowerBound }
+            try check(positions.count == 3 && positions == positions.sorted(), "Auto-export omitted or reordered takes in \(format)")
+            if format == "srt" {
+                try check(exported.contains("00:00:02,000 --> 00:00:03,000"), "SRT timestamps reset at the resume boundary")
+            }
+        }
+        store.play(at: 2.25)
+        try check(store.playing, "Playback could not seek into the third take")
+        store.stopPlayback()
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func resumeSwitchesSourcesAndRefines() async throws {
+        try check(AppSettings.shared.update { $0.captureSources = .microphone }, "Could not select microphone capture")
+        let store = MeetingStore()
+        store.updateAutoRefine(true)
+        await store.startRecording()
+        await store.stopRecording()
+        store.engine.complete(store.engine.jobs[0], text: "Microphone take.")
+        try await eventually("first refinement") { store.engine.jobs.contains(where: \.isRefinement) }
+        store.engine.complete(store.engine.jobs[0], text: "Refined microphone take.")
+        let first = store.selected!
+        let priorRun = first.refinement!
+        try check(priorRun.state == "complete" && store.transcriptVersion == "refined", "First refinement did not finish")
+
+        try check(AppSettings.shared.update { $0.captureSources = .system }, "Could not select system capture")
+        await store.startRecording()
+        let resuming = try manifest(first)
+        try check(store.recordingID == first.id && store.activeCaptureSources == .system, "Resume did not use the selected live sources")
+        try check(resuming.captureSources == .both && resuming.takeBoundaries == [16_000], "Resume did not persist the source union and boundary")
+        try check(resuming.refinement == nil && resuming.refinementHistory?.map(\.id) == [priorRun.id] &&
+                  store.transcriptVersion == "original", "Resume did not preserve the previous pass in history")
+        store.select(first.id)
+        try check(store.transcriptVersion == "original", "Reselecting an ongoing recording hid the combined original")
+        await store.stopRecording()
+        let microphone = try Data(contentsOf: first.folder.appendingPathComponent("microphone.wav"))
+        let system = try Data(contentsOf: first.folder.appendingPathComponent("system.wav"))
+        try check(microphone.count == 64_044 && system.count == microphone.count, "Source switching left track lengths unequal")
+        try check(system[44..<32_044].allSatisfy { $0 == 0 } && microphone[32_044...].allSatisfy { $0 == 0 },
+                  "Inactive source ranges did not contain digital silence")
+        try check(store.engine.jobs.map(\.chunk.id) == ["system-16000"], "Live ASR included padding or requeued the first take")
+        store.engine.complete(store.engine.jobs[0], text: "System take.")
+        try await eventually("combined refinement") { store.engine.jobs.filter(\.isRefinement).count == 2 }
+        let refined = store.engine.jobs
+        try check(Set(refined.map(\.chunk.source)) == ["microphone", "system"] &&
+                  refined.allSatisfy { $0.chunk.start == 0 && $0.chunk.end == 2 && $0.refinementID != priorRun.id },
+                  "The new second pass did not cover the full track union")
+        for job in refined { store.engine.complete(job, text: "Combined \(job.chunk.source).") }
+        try check(store.selected?.refinement?.state == "complete" && store.transcriptVersion == "refined",
+                  "Combined refinement did not finish")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func resumeFailedStartRollsBack() async throws {
+        try check(AppSettings.shared.update { $0.captureSources = .microphone }, "Could not select microphone capture")
+        let store = MeetingStore()
+        store.updateAutoRefine(true)
+        await store.startRecording()
+        await store.stopRecording()
+        store.engine.complete(store.engine.jobs[0], text: "Original first take.")
+        try await eventually("first refinement") { store.engine.jobs.contains(where: \.isRefinement) }
+        store.engine.complete(store.engine.jobs[0], text: "Refined first take.")
+        let first = store.selected!
+        let archive = first.folder.appendingPathComponent("microphone.wav")
+        let original = try Data(contentsOf: archive)
+
+        try check(AppSettings.shared.update { $0.captureSources = .both }, "Could not enable both sources")
+        store.capture.failResumeBeforeLiveAudio = true
+        await store.startRecording()
+        let restored = try manifest(first)
+        let audio = try Data(contentsOf: archive)
+        try check(audio == original && !FileManager.default.fileExists(atPath: first.folder.appendingPathComponent("system.wav").path),
+                  "Failed resume changed a prior archive or left the new source behind")
+        try check(restored.status == first.status && restored.captureSources == first.captureSources &&
+                  restored.takeBoundaries == first.takeBoundaries && restored.segments == first.segments,
+                  "Failed resume changed the prior meeting")
+        try check(restored.refinement?.id == first.refinement?.id && restored.refinement?.state == "complete" &&
+                  restored.refinement?.segments == first.refinement?.segments && restored.refinementHistory == nil &&
+                  store.transcriptVersion == "refined", "Failed resume did not restore the complete refinement")
+        try check(store.errorMessage != nil && !store.starting && !store.recording && store.activeCaptureSources == nil &&
+                  !store.engine.refinementsPaused, "Failed resume left the live controls or engine stuck")
+
+        store.restartRefinement()
+        try await eventually("second pass queued") { store.engine.jobs.contains(where: \.isRefinement) }
+        let active = store.engine.jobs[0]
+        store.engine.onJobStarted?(active)
+        try check(store.selected?.refinement?.state == "running", "The rollback fixture needs an in-flight run")
+        await store.startRecording()
+        try check(store.selected?.refinement?.state == "queued" && store.engine.jobs.map(\.identity) == [active.identity],
+                  "Failed resume did not restart the interrupted refinement")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func resumeAcrossReopen() async throws {
+        try check(AppSettings.shared.update { $0.captureSources = .microphone }, "Could not select microphone capture")
+        let store = MeetingStore()
+        store.updateAutoRefine(false)
+        await store.startRecording()
+        await store.stopRecording()
+        store.engine.complete(store.engine.jobs[0], text: "Before relaunch.")
+        let first = store.selected!
+        let archive = first.folder.appendingPathComponent("microphone.wav")
+        let original = try Data(contentsOf: archive)
+        await store.shutdown()
+
+        let reopened = MeetingStore()
+        reopened.select(first.id)
+        await reopened.startRecording()
+        try check(reopened.recordingID == first.id && reopened.elapsed == 1 &&
+                  reopened.selected?.recordingStartedAt == first.recordingStartedAt, "Relaunch lost the original meeting timeline")
+        await reopened.stopRecording()
+        try check(reopened.engine.jobs.map(\.chunk.id) == ["microphone-16000"], "Relaunch queued the wrong live chunks")
+        reopened.engine.complete(reopened.engine.jobs[0], text: "After relaunch.")
+        let saved = try manifest(first)
+        let appended = try Data(contentsOf: archive)
+        try check(saved.takeBoundaries == [16_000] && saved.ordered.map(\.text) == ["Before relaunch.", "After relaunch."] &&
+                  appended.count == 64_044 && appended[44..<original.count] == original.dropFirst(44),
+                  "Resume after relaunch lost earlier audio or transcript")
+        await reopened.shutdown()
+
+        var interrupted = saved
+        interrupted.status = "starting"
+        interrupted.autoRefineRequested = true
+        interrupted.captureSources = .both
+        interrupted.takeBoundaries = [16_000, 32_000]
+        try MeetingFiles.save(interrupted)
+        let recovered = MeetingStore()
+        try await eventually("refine after interruption before the new source opened") {
+            recovered.engine.jobs.contains(where: \.isRefinement)
+        }
+        let jobs = recovered.engine.jobs
+        try check(jobs.count == 1 && jobs[0].chunk.source == "microphone" && jobs[0].chunk.end == 2 &&
+                  recovered.selected?.ordered == saved.ordered, "Interrupted source switch lost the combined recording")
+        await recovered.shutdown()
+    }
+
+    @MainActor
+    private static func startNewFromImported() async throws {
+        let store = MeetingStore()
+        let input = AppPaths.dataRoot.appendingPathComponent("Imported.wav")
+        let original = fixtureWave(marker: 5)
+        try original.write(to: input)
+        await store.importAudio(from: input)
+        let imported = store.selected!
+        try check(imported.isImported && !imported.canResumeRecording, "Imported meeting was marked resumable")
+        await store.startRecording()
+        try check(store.recordingID != nil && store.recordingID != imported.id && store.selected?.isImported == false,
+                  "Recording from an imported selection did not create a separate meeting")
+        await store.stopRecording()
+        let unchanged = try Data(contentsOf: imported.folder.appendingPathComponent("imported.wav"))
+        let files = try FileManager.default.contentsOfDirectory(atPath: imported.folder.path)
+        try check(unchanged == original && files.filter { $0.hasSuffix(".wav") } == ["imported.wav"],
+                  "Recording modified the imported meeting's audio archives")
+        await store.shutdown()
+    }
+
+    @MainActor
+    private static func singleSourceRecordings() async throws {
+        let store = MeetingStore()
+        try check(AppSettings.shared.update { $0.captureSources = .system }, "Could not set system-only capture")
+        store.capture.failStartBeforeCreatingArchive = true
+        await store.startRecording()
+        let draft = try manifest(store.selected!)
+        try check(draft.status == "draft" && draft.captureSources == nil, "An empty failed start retained its source selection")
+        store.capture.failStartBeforeCreatingArchive = false
+
+        for (mode, source): (CaptureSourceMode, String) in [(.microphone, "microphone"), (.system, "system")] {
+            store.newMeeting()
+            try check(AppSettings.shared.update { $0.captureSources = mode }, "Could not set \(mode) capture")
+            store.capture.startGate.open = false
+            let start = Task { await store.startRecording() }
+            try await eventually("capture start with \(source)") { store.starting && store.selected?.status == "starting" }
+            let starting = try manifest(store.selected!)
+            try check(starting.captureSources == mode, "Capture started before the source was persisted")
+            try check(AppSettings.shared.update { $0.captureSources = .both }, "Could not update the next recording's sources")
+            store.capture.startGate.release()
+            await start.value
+            await store.stopRecording()
+            let saved = try manifest(store.selected!)
+            let waves = try FileManager.default.contentsOfDirectory(atPath: saved.folder.path).filter { $0.hasSuffix(".wav") }
+            try check(saved.captureSources == mode && saved.duration >= 1 && waves == ["\(source).wav"],
+                      "Capture did not save the expected single-source recording")
+            try check(store.engine.jobs.map(\.chunk.source) == [source], "First pass used a different capture source")
+            store.engine.complete(store.engine.jobs[0], text: "Original speech")
+            try await eventually("second pass for \(source)") { store.engine.jobs.contains(where: \.isRefinement) }
+            try check(store.engine.jobs.map(\.chunk.source) == [source], "Second pass opened the wrong archive")
+            store.engine.complete(store.engine.jobs[0], text: "Refined speech")
+            try check(store.selected?.refinement?.state == "complete", "Second pass did not finish")
+            store.play()
+            try check(store.playing && store.errorMessage == nil, "Single-source playback failed")
+            store.stopPlayback()
+        }
         await store.shutdown()
     }
 

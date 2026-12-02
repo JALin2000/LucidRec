@@ -84,6 +84,10 @@ struct LocalVerbatimApp: App {
             Button(tr("显示主窗口", "Show main window")) { AppExperience.shared.showMain() }
             if store.starting { Button(tr("取消启动", "Cancel start")) { store.cancelStarting() } }
             else if store.recording { Button(tr("结束录音", "Stop recording")) { Task { await store.stopRecording() } } }
+            else if store.selected?.canResumeRecording == true {
+                Button(tr("继续当前会议", "Resume current meeting")) { Task { await store.startRecording() } }.disabled(!store.canStart)
+                Button(tr("新建并开始录音", "New recording")) { Task { await store.startNewRecording() } }.disabled(!store.canStart)
+            }
             else { Button(tr("开始录音", "Start recording")) { Task { await store.startRecording() } }.disabled(!store.canStart) }
             Button(tr("设置…", "Settings…")) { AppExperience.shared.openSettings() }
             Divider()

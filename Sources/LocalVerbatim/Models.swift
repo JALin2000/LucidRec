@@ -151,6 +151,11 @@ struct TermTemplate: Codable, Identifiable {
     var name: String
     var vocabulary: String
     var context: String
+
+    var displayName: String {
+        if name == "上次会议" || name == "Last meeting" { return tr("上次会议", "Last meeting") }
+        return name
+    }
 }
 
 struct MeetingPreferences: Codable {
@@ -179,6 +184,41 @@ struct RefinementRun: Codable, Identifiable {
     var fraction: Double { chunks.isEmpty ? (state == "complete" ? 1 : 0) : Double(completedIDs.count) / Double(chunks.count) }
 }
 
+enum CaptureSourceMode: String, Codable, CaseIterable, Equatable {
+    case both, microphone, system
+
+    var includesMicrophone: Bool { self != .system }
+    var includesSystem: Bool { self != .microphone }
+
+    func union(_ other: CaptureSourceMode) -> CaptureSourceMode {
+        self == other ? self : .both
+    }
+
+    var sources: [String] {
+        switch self {
+        case .both: return ["microphone", "system"]
+        case .microphone: return ["microphone"]
+        case .system: return ["system"]
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .both: return tr("双路", "Both")
+        case .microphone: return tr("仅麦克风", "Mic only")
+        case .system: return tr("仅电脑声音", "System only")
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .both: return tr("麦克风 + 电脑声音", "Microphone + System audio")
+        case .microphone: return tr("仅麦克风", "Microphone only")
+        case .system: return tr("仅电脑声音", "System audio only")
+        }
+    }
+}
+
 struct Meeting: Codable, Identifiable {
     var id = UUID().uuidString
     var directoryName: String? = nil
@@ -195,8 +235,11 @@ struct Meeting: Codable, Identifiable {
     var templateID: String?
     var autoRefineRequested: Bool?
     var importedAudioFilename: String?
+    var captureSources: CaptureSourceMode? = nil
+    var takeBoundaries: [Int64]? = nil
     var isImported: Bool { importedAudioFilename != nil }
-    var audioSources: [String] { isImported ? ["imported"] : ["microphone", "system"] }
+    var canResumeRecording: Bool { !isImported && status != "draft" }
+    var audioSources: [String] { isImported ? ["imported"] : (captureSources ?? .both).sources }
     var refinement: RefinementRun?
     var refinementHistory: [RefinementRun]?
     var notes = ""
@@ -238,7 +281,13 @@ struct Meeting: Codable, Identifiable {
 
     var preferredTranscriptVersion: String {
         if refinement?.state == "complete" { return "refined" }
-        if let previous = refinementHistory?.last(where: { $0.state == "complete" }) { return Self.historyVersion(previous) }
+        // A historical pass is a default only if it includes the latest take.
+        let latestTakeStart = takeBoundaries?.max().map { Double($0) / 16_000 }
+        if let previous = refinementHistory?.last(where: { run in
+            guard run.state == "complete" else { return false }
+            guard let latestTakeStart else { return true }
+            return run.chunks.contains { $0.end > latestTakeStart }
+        }) { return Self.historyVersion(previous) }
         return "original"
     }
 

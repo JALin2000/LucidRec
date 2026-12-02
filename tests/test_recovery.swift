@@ -11,12 +11,80 @@ struct RecoveryChecks {
         defer { try? FileManager.default.removeItem(at: root) }
         try missingTailMovedPathsAndHeader()
         try missingPendingChunk()
+        try singleSourceRecordings()
         try emptyAndExactBoundaries()
         try invalidFormatsStayUntouched()
         try halfWrittenSample()
         try adaptivePauseRecovery()
+        try resumesAfterCompletedTail()
+        try resumesAfterSilentTake()
         try refusesLinkedChunkDirectory()
         print("PASS: recovery repairs checkpoint headers; reconstructs missing/tail jobs; rebases moved paths; preserves completed IDs and existing files; is idempotent; handles silence, empty archives, exact boundaries, invalid formats and partial samples")
+    }
+
+    private static func resumesAfterCompletedTail() throws {
+        var meeting = Meeting()
+        meeting.captureSources = .microphone
+        meeting.status = "recovered"
+        meeting.takeBoundaries = [544_000, 368_000, 0, -1, 368_000, 800_000]
+        let chunks = MeetingFiles.chunks(in: meeting.folder)
+        try FileManager.default.createDirectory(at: chunks, withIntermediateDirectories: true)
+        let archive = meeting.folder.appendingPathComponent("microphone.wav")
+        try makeWave(archive, frames: 544_000, declaredFrames: 368_000)
+        let full = AudioChunk(id: "microphone-0", source: "microphone", start: 0, end: 18,
+                              path: chunks.appendingPathComponent("microphone-0.wav").path)
+        let tail = AudioChunk(id: "microphone-276000", source: "microphone", start: 17.25, end: 23,
+                              path: chunks.appendingPathComponent("microphone-276000.wav").path)
+        try makeWave(URL(fileURLWithPath: tail.path), frames: 92_000)
+        let tailBytes = try Data(contentsOf: URL(fileURLWithPath: tail.path))
+        meeting.chunks = [full, tail]
+        meeting.completedIDs = [full.id, tail.id]
+
+        let recovered = try RecordingRecovery.recover(meeting)
+        precondition(recovered.chunks.map(\.id) == [full.id, tail.id, "microphone-368000"])
+        precondition(recovered.completedIDs == meeting.completedIDs && recovered.outstanding.count == 1)
+        precondition(recovered.chunks[1].end == 23 && recovered.outstanding[0].start == 23 && recovered.outstanding[0].end == 34)
+        let retainedTail = try Data(contentsOf: URL(fileURLWithPath: recovered.chunks[1].path))
+        let recoveredWave = try Data(contentsOf: URL(fileURLWithPath: recovered.outstanding[0].path))
+        precondition(retainedTail == tailBytes && recoveredWave.count == 44 + (544_000 - 368_000) * 2)
+        let again = try RecordingRecovery.recover(recovered)
+        precondition(recovered.chunks.map(\.path) == again.chunks.map(\.path))
+    }
+
+    private static func resumesAfterSilentTake() throws {
+        var meeting = Meeting()
+        meeting.captureSources = .system
+        meeting.takeBoundaries = [400_000]
+        try FileManager.default.createDirectory(at: meeting.folder, withIntermediateDirectories: true)
+        let archive = meeting.folder.appendingPathComponent("system.wav")
+        try makeWave(archive, frames: 712_000, declaredFrames: 400_000, silence: true)
+        let handle = try FileHandle(forUpdating: archive)
+        try handle.seek(toOffset: 44 + 400_000 * 2)
+        try handle.write(contentsOf: Data(repeating: 0x31, count: (712_000 - 400_000) * 2))
+        try handle.close()
+
+        let recovered = try RecordingRecovery.recover(meeting)
+        precondition(recovered.chunks.map(\.id) == ["system-400000", "system-676000"])
+        precondition(recovered.chunks.map(\.start) == [25, 42.25] && recovered.chunks.map(\.end) == [43, 44.5])
+        print("PASS: recovery preserves earlier take chunks and skips a silent take at the exact resume boundary")
+    }
+
+    private static func singleSourceRecordings() throws {
+        for (mode, source): (CaptureSourceMode, String) in [(.microphone, "microphone"), (.system, "system")] {
+            var meeting = Meeting()
+            meeting.captureSources = mode
+            meeting.status = "interrupted"
+            try FileManager.default.createDirectory(at: meeting.folder, withIntermediateDirectories: true)
+            let archive = meeting.folder.appendingPathComponent("\(source).wav")
+            try makeWave(archive, frames: 48_000, declaredFrames: 0)
+            let recovered = try RecordingRecovery.recover(meeting)
+            precondition(recovered.captureSources == mode && recovered.duration == 3)
+            precondition(recovered.chunks.map(\.source) == [source] && recovered.chunks.first?.end == 3)
+            precondition(FileManager.default.fileExists(atPath: recovered.chunks[0].path))
+            let restoredHeader = try prefix(archive)
+            precondition(u32(restoredHeader, 40) == 96_000)
+        }
+        print("PASS: microphone-only and system-only archives recover independently")
     }
 
     private static func missingTailMovedPathsAndHeader() throws {
