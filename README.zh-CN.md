@@ -8,7 +8,7 @@
 
 `Apple Silicon` · `macOS 15+` · `Qwen3-ASR-1.7B (MLX)` · `Apache-2.0`
 
-**[下载 v0.6.1 安装包（DMG）](https://github.com/JALin2000/LucidRec/releases/download/v0.6.1/LucidRec-0.6.1-mac-arm64.dmg)**（约 115 MB）· [更新说明](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1) · [English](README.md)
+**[下载 v0.6.2 安装包（DMG）](https://github.com/JALin2000/LucidRec/releases/download/v0.6.2/LucidRec-0.6.2-mac-arm64.dmg)**（约 115 MB）· [更新说明](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.2) · [English](README.md)
 
 </div>
 

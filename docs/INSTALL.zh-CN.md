@@ -8,7 +8,7 @@
 
 应用和一个模型合计建议预留至少 6 GB，另留下载工作文件和录音所需空间。独立安装包内含 Python 运行时，使用时不需要开发工具或账号。
 
-[GitHub v0.6.1 发布页](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1)提供澄录（LucidRec）预览安装包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
+[GitHub v0.6.2 发布页](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.2)提供澄录（LucidRec）预览安装包。构建澄录（LucidRec）请参照[开发说明](DEVELOPMENT.zh-CN.md)。预览版采用临时签名，未经 Apple 公证，受管理的 Mac 可能禁止运行。
 
 ## 安装预览版 DMG
 
@@ -37,7 +37,7 @@
 
 ## 授权并检查两路声音
 
-按 macOS 提示允许麦克风和“屏幕与系统音频录制”，具体名称随系统版本而异。应用通过 ScreenCaptureKit 获取系统音频，不保存屏幕画面或视频。
+按 macOS 提示允许麦克风和“屏幕与系统音频录制”下的“仅系统音频录制”，具体名称随系统版本而异。应用通过 CoreAudio Process Tap 获取系统音频，无需屏幕录制权限，不保存屏幕画面或视频。
 
 进入**设置 → 录音**，选择输入设备，运行 **10 秒收音测试**。说一句话并让测试提示音播放，确认两路都显示“收到音频”，再分别点击回放核对内容。权限开关已打开，不一定代表设备正在提供有效音频。
 

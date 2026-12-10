@@ -74,11 +74,456 @@
         precondition(rightOnly.max()! > 0.15, "Downmix dropped the right channel")
         try rightOnlyTrack.finish(onChunk: { _ in })
         print("PASS: conversion and right-channel downmix; archive integrity; fixed/adaptive pause-end boundaries; overlap within silence; partial tails; exclusive creation; nonfinite clipping")
+        checkRingCapacity()
+        checkFormatPublication()
+        checkChopDetector()
+        try checkAudioBufferListConversion(in: directory)
+        try await checkChopReconnect(in: directory)
+        try await checkSystemAudioSink(in: directory)
+        try await checkSystemAudioWatchdog(in: directory)
+        try await checkDisruptionReconnect(in: directory)
+        try await checkMidCallSilence(in: directory)
+        try await checkStalledReconnect(in: directory)
         try await checkSingleSourceSinks(in: directory)
         try await checkResumedCapture(in: directory)
         try await checkResumeRollback(in: directory)
         try checkAppendRepairsHeader(in: directory)
         try await checkMediaImports(in: directory)
+    }
+
+    private static func checkRingCapacity() {
+        let ring = SystemTapRingBuffer(slotCount: 3, maxPlanes: 2, maxSlotBytes: 23)
+        let list = AudioBufferList.allocate(maximumBuffers: 2)
+        defer { free(list.unsafeMutablePointer) }
+        var value: UInt32 = 0
+        withUnsafeMutablePointer(to: &value) { data in
+            let valid = AudioBuffer(mNumberChannels: 1, mDataByteSize: 4, mData: data)
+            list[0] = valid
+            list[1] = valid
+            for round in 0..<5 {
+                for index in 0..<3 {
+                    let time = round * 3 + index
+                    data.pointee = UInt32(time)
+                    precondition(ring.push(list.unsafePointer, presentationTime: Double(time)))
+                }
+                precondition(!ring.push(list.unsafePointer, presentationTime: -1))
+                precondition(ring.droppedCount.load(ordering: .relaxed) == round + 1)
+                var expected = round * 3
+                let count = ring.drain { received, _, time in
+                    precondition(time == Double(expected) && received.pointee.mNumberBuffers == 2)
+                    for plane in UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: received)) {
+                        precondition(Int(bitPattern: plane.mData!) % 16 == 0 && plane.mDataByteSize == 4)
+                        precondition(plane.mData!.load(as: UInt32.self) == expected)
+                    }
+                    expected += 1
+                }
+                precondition(count == 3)
+            }
+            // Eight bytes fit after the first four only if plane alignment is ignored.
+            list[1].mDataByteSize = 8
+            precondition(!ring.push(list.unsafePointer, presentationTime: -1))
+            list[1] = valid
+            list[1].mData = nil
+            precondition(!ring.push(list.unsafePointer, presentationTime: -1))
+            list[1] = valid
+            list[1].mDataByteSize = 0
+            precondition(!ring.push(list.unsafePointer, presentationTime: -1))
+            for count: UInt32 in [0, 3] {
+                list.unsafeMutablePointer.pointee.mNumberBuffers = count
+                precondition(!ring.push(list.unsafePointer, presentationTime: -1))
+            }
+            list.unsafeMutablePointer.pointee.mNumberBuffers = 1
+            precondition(ring.push(list.unsafePointer, presentationTime: 100))
+            precondition(ring.drain { _, _, time in precondition(time == 100) } == 1)
+        }
+        print("PASS: ring wraps, aligns each plane, counts overflow, and recovers from invalid input")
+    }
+
+    private static func checkFormatPublication() {
+        let ring = SystemTapRingBuffer(slotCount: 2, maxPlanes: 1, maxSlotBytes: 16)
+        let writer = DispatchQueue(label: "test.format-publication")
+        writer.async {
+            for i: UInt32 in 1...20_000 {
+                var format = AudioStreamBasicDescription()
+                format.mSampleRate = Double(i)
+                format.mChannelsPerFrame = i
+                format.mBitsPerChannel = i
+                ring.updateFormat(format)
+            }
+        }
+        for _ in 0..<20_000 {
+            let snapshot = ring.currentFormat()
+            precondition(snapshot.mSampleRate == Double(snapshot.mChannelsPerFrame))
+            precondition(snapshot.mChannelsPerFrame == snapshot.mBitsPerChannel)
+        }
+        writer.sync {}
+        precondition(ring.currentFormat().mSampleRate == 20_000)
+    }
+
+    private static func checkChopDetector() {
+        var detector = SystemAudioChopDetector()
+        func observe(_ samples: [Float], _ time: Double) -> (Int, Int) {
+            detector.observe(samples, at: time)
+        }
+        let zero = Float.zero
+        // The run, its trailing low-level samples and the confirming peak span callbacks.
+        precondition(observe([0.1] + Array(repeating: zero, count: 32), 10) == (0, 0))
+        precondition(observe(Array(repeating: zero, count: 32) + [0.0003], 10.1) == (0, 0))
+        precondition(observe([0.003], 10.2) == (1, 1))
+        precondition(observe([], 11.3) == (0, 1))
+        precondition(observe([], 12.3) == (0, 0))
+        for length in [63, 64, 960, 961] {
+            detector.reset()
+            let counts = observe([0.01] + Array(repeating: zero, count: length) + [0.01], 15)
+            precondition(counts.0 == ((64...960).contains(length) ? 1 : 0))
+        }
+        detector.reset()
+        precondition(observe(Array(repeating: zero, count: 100) + [0.2], 20) == (0, 0))
+        precondition(observe(Array(repeating: zero, count: 100) + [0.0003], 21) == (0, 0))
+    }
+
+    private static func checkAudioBufferListConversion(in directory: URL) throws {
+        for interleaved in [true, false] {
+            let stereo = pcmBuffer(amplitudes: [0, 0.4], interleaved: interleaved)
+            precondition(stereo.audioBufferList.pointee.mNumberBuffers == (interleaved ? 1 : 2))
+            let track = try CaptureTrack(source: "tap-\(interleaved)", directory: directory, chunks: directory)
+            let first = try track.convert(audioBufferList: stereo.audioBufferList,
+                                          asbd: stereo.format.streamDescription.pointee, averagingChannels: true)
+            precondition((1100...1600).contains(first.count), "Unexpected number of resampled frames")
+            precondition(first.max()! > 0.18 && first.max()! < 0.22, "Right channel was lost or undownmixed")
+
+            let reference = try CaptureTrack(source: "tap-reference-\(interleaved)", directory: directory, chunks: directory)
+            let referenceSamples = try reference.convert(audioBufferList: stereo.audioBufferList,
+                                                         asbd: stereo.format.streamDescription.pointee, averagingChannels: true)
+            try reference.appendContinuous(referenceSamples, onChunk: { _ in })
+            try reference.finish(onChunk: { _ in })
+
+            let ringTrack = try CaptureTrack(source: "ring-\(interleaved)", directory: directory, chunks: directory)
+            let ring = SystemTapRingBuffer(slotCount: 2)
+            ring.updateFormat(stereo.format.streamDescription.pointee)
+            precondition(ring.push(stereo.audioBufferList, presentationTime: 10))
+            for plane in UnsafeMutableAudioBufferListPointer(stereo.mutableAudioBufferList) {
+                memset(plane.mData!, 0, Int(plane.mDataByteSize))
+            }
+            let mono = pcmBuffer(amplitudes: [0.5], interleaved: false, rate: 16_000, frames: 1_600)
+            let switched = try track.convert(audioBufferList: mono.audioBufferList,
+                                             asbd: mono.format.streamDescription.pointee, averagingChannels: true)
+            let monoFrames = Int(mono.frameLength)
+            precondition(first.count + switched.count == Int(reference.writtenFrames) + monoFrames)
+            precondition(switched.suffix(monoFrames).max()! > 0.49)
+            ring.updateFormat(mono.format.streamDescription.pointee)
+            precondition(ring.push(mono.audioBufferList, presentationTime: 11))
+            var times: [Double] = []
+            ring.drain { list, asbd, time in
+                times.append(time)
+                let samples = try! ringTrack.convert(audioBufferList: list, asbd: asbd, averagingChannels: true)
+                precondition(samples == (time == 10 ? first : switched), "Ring lost PCM or format-change tail")
+            }
+            precondition(times == [10, 11])
+            try ringTrack.finish(onChunk: { _ in })
+
+            mono.frameLength = 0
+            precondition(!ring.push(mono.audioBufferList, presentationTime: 12))
+            let empty = try track.convert(audioBufferList: mono.audioBufferList,
+                                          asbd: mono.format.streamDescription.pointee, averagingChannels: true)
+            precondition(empty.isEmpty)
+            try track.finish(onChunk: { _ in })
+        }
+        print("PASS: CoreAudio buffer lists preserve right-only interleaved and planar audio, drain on format change, and skip empty buffers")
+    }
+
+    private static func checkSystemAudioSink(in directory: URL) async throws {
+        let folder = directory.appendingPathComponent("tap-archive")
+        let sink = try CaptureSink(directory: folder, sources: .system)
+        var chunks: [AudioChunk] = []
+        var frames: Int64 = 0
+        sink.onChunk = { chunks.append($0) }
+        sink.onFrames = { source, count in
+            precondition(source == "system")
+            frames = count
+        }
+        sink.onFailure = { preconditionFailure($0.localizedDescription) }
+        let start = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+        sink.setOriginToNow()
+        sink.queue.async {
+            let stereo = pcmBuffer(amplitudes: [0, 0.4], interleaved: true)
+            sink.handleAudioBufferList(stereo.audioBufferList, asbd: stereo.format.streamDescription.pointee,
+                                       presentationTime: start, source: "system")
+        }
+        await sink.finish(padToNow: false)
+        let archive = folder.appendingPathComponent("system.wav")
+        let file = try AVAudioFile(forReading: archive)
+        precondition(file.fileFormat.sampleRate == 16_000 && file.fileFormat.channelCount == 1)
+        precondition(file.fileFormat.streamDescription.pointee.mBitsPerChannel == 16)
+        precondition(frames > 0 && (1500...1650).contains(file.length),
+                     "Expected about 1600 archive frames, got \(file.length) (\(frames) from the callback)")
+        precondition(chunks.map(\.id) == ["system-0"] && chunks[0].source == "system")
+        precondition(chunks[0].start == 0 && chunks[0].end == Double(file.length) / 16_000)
+        let audio = try Data(contentsOf: archive)
+        let chunk = try Data(contentsOf: URL(fileURLWithPath: chunks[0].path))
+        precondition(chunk == audio && audio.dropFirst(44).contains { $0 != 0 })
+        print("PASS: CoreAudio callbacks write 16 kHz mono PCM16 archives and emit timed system chunks")
+    }
+
+    private static func checkSystemAudioWatchdog(in directory: URL) async throws {
+        for mode in [CaptureSourceMode.system, .both] {
+            let sink = try CaptureSink(directory: directory.appendingPathComponent("tap-warning-\(mode.rawValue)"),
+                                       sources: mode, systemOnlyQuietThreshold: 0.1, dualSystemQuietThreshold: 0.2)
+            var warnings: [String?] = []
+            sink.onWarning = { warnings.append($0) }
+            sink.onFailure = { preconditionFailure($0.localizedDescription) }
+            sink.setOriginToNow()
+            sink.queue.async {
+                let start = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+                let quiet = pcmBuffer(amplitudes: [0, 0], interleaved: true)
+                sink.handleAudioBufferList(quiet.audioBufferList, asbd: quiet.format.streamDescription.pointee,
+                                           presentationTime: start, source: "system")
+                sink.checkAudio(now: start)
+                precondition(warnings.isEmpty)
+                if mode == .both {
+                    sink.handleSampleBuffer(audioSample(amplitudes: [0, 0]), source: "microphone")
+                    sink.checkAudio(now: start + 0.3)
+                    precondition(warnings.isEmpty, "Dual capture must wait for microphone signal")
+                    sink.handleSampleBuffer(audioSample(amplitudes: [0.4, 0.4]), source: "microphone")
+                }
+                sink.checkAudio(now: start + 0.3)
+                sink.checkAudio(now: start + 0.4)
+                precondition(warnings.count == 1 && warnings[0]?.contains(tr("仅系统音频录制", "System Audio Recording Only")) == true)
+
+                let signal = pcmBuffer(amplitudes: [0, 0.4], interleaved: false)
+                sink.handleAudioBufferList(signal.audioBufferList, asbd: signal.format.streamDescription.pointee,
+                                           presentationTime: .nan, source: "system")
+                precondition(warnings.count == 2 && warnings[1] == nil, "System signal must clear the warning immediately")
+                sink.checkAudio(now: start + 0.5)
+                precondition(warnings.count == 2, "The warning must stay cleared after signal arrives")
+            }
+            await sink.finish(padToNow: false)
+        }
+
+        for checkWhileRecording in [true, false] {
+            let sink = try CaptureSink(directory: directory.appendingPathComponent("tap-no-frames-\(checkWhileRecording)"), sources: .system)
+            var failures: [String] = []
+            sink.onFailure = { failures.append($0.localizedDescription) }
+            sink.onWarning = { _ in preconditionFailure("Missing callbacks must fail instead of warning") }
+            sink.setOriginToNow()
+            let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+            if checkWhileRecording { sink.queue.async { sink.checkAudio(now: now + 5.1) } }
+            await sink.finish(padToNow: true, stoppedAt: now + 2.1)
+            precondition(failures.count == 1 && failures[0].contains(tr("没有收到系统音频数据", "No system audio data arrived")))
+        }
+        print("PASS: digital silence warns once, dual capture waits for microphone signal, system signal clears the warning, and missing callbacks fail")
+    }
+
+    // Advance the clock and feed real PCM independently of the wall clock and recording devices.
+    private final class WatchdogFixture {
+        var now = 100.0
+        var outputRunning = true
+        var outputQueries = 0
+        var requests = 0
+        var warnings: [String?] = []
+        var failures: [String] = []
+        let signal = pcmBuffer(amplitudes: [0.5], interleaved: false, rate: 16_000, frames: 1_600)
+        let silence = pcmBuffer(amplitudes: [0], interleaved: false, rate: 16_000, frames: 1_600)
+
+        func makeSink(in folder: URL, mode: CaptureSourceMode) throws -> CaptureSink {
+            let sink = try CaptureSink(directory: folder, sources: mode, midCallQuietWarningThreshold: 4,
+                                       postDisruptionReconnectDelay: 0.5, midCallReconnectDelay: 3,
+                                       reconnectCooldown: 1, maxReconnectsWithoutSignal: 2,
+                                       isOtherOutputRunning: { self.outputQueries += 1; return self.outputRunning },
+                                       hostTime: { self.now })
+            sink.onSystemReconnectNeeded = { self.requests += 1 }
+            sink.onWarning = { self.warnings.append($0) }
+            sink.onFailure = { self.failures.append($0.localizedDescription) }
+            sink.setOriginToNow()
+            sink.stopWatching() // The test drives every watchdog tick.
+            return sink
+        }
+
+        func tick(_ sink: CaptureSink, at time: Double, system: AVAudioPCMBuffer?, mic: Bool = false) {
+            sink.queue.sync {
+                now = time
+                if let system {
+                    sink.handleAudioBufferList(system.audioBufferList, asbd: system.format.streamDescription.pointee,
+                                               presentationTime: now, source: "system")
+                }
+                if mic { sink.handleSampleBuffer(audioSample(amplitudes: [0.4]), source: "microphone") }
+                sink.checkAudio(now: now)
+            }
+        }
+    }
+
+    private static func checkChopReconnect(in directory: URL) async throws {
+        for disrupted in [false, true] {
+            let f = WatchdogFixture()
+            let sink = try CaptureSink(directory: directory.appendingPathComponent("chop-\(disrupted)"), sources: .system,
+                                       chopReconnectCooldown: disrupted ? 0 : 1, maxChopReconnectsInWindow: 2,
+                                       chopWindowSeconds: 4, hostTime: { f.now })
+            var requests: [Double] = []
+            sink.onSystemReconnectNeeded = { requests.append(f.now) }
+            sink.onFailure = { preconditionFailure($0.localizedDescription) }
+            sink.setOriginToNow()
+            sink.stopWatching()
+            // Match the tap's 48 kHz / 512-frame callback and 1024-frame beat.
+            // The sink runs the production resampler before the detector.
+            let pcm = pcmBuffer(amplitudes: [0], interleaved: false, rate: 48_000, frames: 512)
+            var frame = 0
+            func feed(_ hundredths: Int, sample: (Int, Float) -> Float) {
+                sink.queue.sync {
+                    let end = frame + hundredths * 480
+                    while frame < end {
+                        let count = min(512, end - frame)
+                        pcm.frameLength = AVAudioFrameCount(count)
+                        let timestamp = 100 + Double(frame) / 48_000
+                        for i in 0..<count {
+                            let tone = Float(0.25 * sin(Double(frame) * 2 * .pi * 440 / 48_000))
+                            pcm.floatChannelData![0][i] = sample(frame, tone)
+                            frame += 1
+                        }
+                        f.now = 100 + Double(frame) / 48_000
+                        sink.handleAudioBufferList(pcm.audioBufferList, asbd: pcm.format.streamDescription.pointee,
+                                                   presentationTime: timestamp, source: "system")
+                    }
+                }
+            }
+            feed(300) { _, tone in tone }
+            // Voiced syllables separated by 150, 200, and 250 ms of silence.
+            feed(360) { i, tone in
+                let position = (i / 3) % 14_400
+                return position < 1600 || (4000..<5600).contains(position) || (8800..<10400).contains(position) ? tone : 0
+            }
+            // Same beat and amplitude as the failure, with a nonzero noise floor.
+            feed(300) { i, tone in i % 1024 < 432 ? tone : 0.0003 }
+            precondition(requests.isEmpty, "Clean audio triggered chop recovery")
+
+            let start = f.now
+            if disrupted { sink.queue.sync { sink.recordSystemAudioDisruption(at: start) } }
+            func chopped(_ frame: Int, _ tone: Float) -> Float { frame % 1024 < 432 ? tone : 0 }
+            feed(disrupted ? 100 : 200, sample: chopped)
+            precondition(requests.count == 1 && requests[0] - start <= (disrupted ? 1 : 2))
+            // Check that the reduced threshold really responds earlier than the default.
+            precondition(requests[0] - start <= (disrupted ? 0.16 : 0.30))
+            let completed = f.now
+            sink.completeSystemReconnect(succeeded: true, at: completed)
+            feed(10) { _, tone in tone }
+            precondition(requests.count == 1, "Old holes survived successful reconnect")
+            if !disrupted {
+                feed(85, sample: chopped)
+                precondition(requests.count == 1, "Cooldown must run from completion")
+                feed(15, sample: chopped)
+                precondition(requests.count == 2)
+                sink.completeSystemReconnect(succeeded: true, at: f.now)
+                feed(101, sample: chopped)
+                precondition(requests.count == 2, "Window cap was bypassed")
+                feed(200, sample: chopped)
+                precondition(requests.count == 3 && requests[2] - requests[0] >= 4)
+            }
+            await sink.finish(padToNow: false)
+            print("PASS: chop reconnect in \(Int(((requests[0] - start) * 1000).rounded())) ms (recent disruption: \(disrupted)), clean controls and retry limits")
+        }
+    }
+
+    private static func checkDisruptionReconnect(in directory: URL) async throws {
+        let f = WatchdogFixture()
+        let sink = try f.makeSink(in: directory.appendingPathComponent("disruption"), mode: .system)
+        f.tick(sink, at: 100.1, system: f.signal)
+        sink.queue.sync { sink.recordSystemAudioDisruption(at: 100.25) }
+        f.tick(sink, at: 100.5, system: f.silence)
+        precondition(f.requests == 0 && f.outputQueries == 0)
+        f.outputRunning = false
+        f.tick(sink, at: 100.75, system: f.silence)
+        precondition(f.requests == 0 && f.outputQueries == 1)
+        f.outputRunning = true
+        f.tick(sink, at: 101, system: f.silence)
+        f.tick(sink, at: 102, system: f.silence)
+        precondition(f.requests == 1, "Overlapping reconnects were requested")
+        sink.completeSystemReconnect(succeeded: true, at: 102)
+        f.tick(sink, at: 102.75, system: f.silence)
+        precondition(f.requests == 1 && f.outputQueries == 2)
+        f.tick(sink, at: 103, system: f.silence)
+        precondition(f.requests == 2)
+        sink.completeSystemReconnect(succeeded: true, at: 103)
+        f.tick(sink, at: 104, system: f.silence)
+        precondition(f.requests == 2, "Reconnects exceeded the limit without signal")
+        f.tick(sink, at: 104.25, system: f.signal)
+        f.tick(sink, at: 104.5, system: f.silence)
+        precondition(f.requests == 2, "A disruption before the recovered signal is stale")
+        sink.noteSystemAudioDisruption(at: 104.5)
+        f.tick(sink, at: 105, system: f.silence)
+        precondition(f.requests == 3 && f.failures.isEmpty)
+        await sink.finish(padToNow: false)
+        print("PASS: post-disruption reconnect checks active output, cooldown, in-flight requests, retry limit and signal recovery")
+    }
+
+    private static func checkMidCallSilence(in directory: URL) async throws {
+        for mode in [CaptureSourceMode.system, .both] {
+            let f = WatchdogFixture()
+            let folder = directory.appendingPathComponent("mid-call-\(mode.rawValue)")
+            let sink = try f.makeSink(in: folder, mode: mode)
+            f.tick(sink, at: 100.25, system: f.signal)
+            f.tick(sink, at: 103, system: f.silence)
+            precondition(f.requests == 0 && f.outputQueries == 0)
+            f.tick(sink, at: 103.25, system: f.silence)
+            precondition(f.requests == 1 && f.warnings.isEmpty)
+            sink.completeSystemReconnect(succeeded: true, at: 103.5)
+            if mode == .both {
+                f.tick(sink, at: 104.25, system: f.silence)
+                precondition(f.warnings.isEmpty, "Dual warning needs a more recent microphone signal")
+                f.outputRunning = false
+                f.tick(sink, at: 104.5, system: f.silence, mic: true)
+                precondition(f.warnings.isEmpty && f.requests == 1)
+                f.outputRunning = true
+            }
+            f.tick(sink, at: 104.75, system: f.silence)
+            precondition(f.warnings.count == 1 && f.warnings[0]?.contains(tr("仅系统音频录制", "System Audio Recording Only")) == true)
+            f.tick(sink, at: 105, system: f.signal)
+            precondition(f.warnings.count == 2 && f.warnings[1] == nil && f.failures.isEmpty)
+            await sink.finish(padToNow: false)
+
+            let wav = try Data(contentsOf: folder.appendingPathComponent("system.wav")).dropFirst(44)
+            func samples(start: Int, count: Int) -> Data { Data(wav.dropFirst(start * 2).prefix(count * 2)) }
+            precondition(wav.count == Int(5.1 * 16_000) * 2)
+            precondition(samples(start: 4_000, count: 1_600).contains { $0 != 0 })
+            precondition(samples(start: 5_600, count: 74_400).allSatisfy { $0 == 0 })
+            precondition(samples(start: 80_000, count: 1_600).contains { $0 != 0 })
+        }
+        print("PASS: sustained mid-call silence reconnects, warns, and clears on renewed signal on the same WAV timeline")
+    }
+
+    private static func checkStalledReconnect(in directory: URL) async throws {
+        for mode in [CaptureSourceMode.system, .both] {
+            for reconnectFailed in [true, false] {
+                let f = WatchdogFixture()
+                f.outputRunning = false
+                let folder = directory.appendingPathComponent("stalled-\(mode.rawValue)-\(reconnectFailed)")
+                let sink = try f.makeSink(in: folder, mode: mode)
+                f.tick(sink, at: 100.25, system: f.signal)
+                f.tick(sink, at: 105.5, system: nil, mic: mode == .both)
+                precondition(f.requests == 1 && f.failures.isEmpty, "Stalled callbacks must request recovery first")
+                sink.completeSystemReconnect(succeeded: !reconnectFailed, at: 105.5)
+                if !reconnectFailed {
+                    f.tick(sink, at: 106.5, system: nil)
+                    precondition(f.requests == 2 && f.failures.isEmpty)
+                    sink.completeSystemReconnect(succeeded: true, at: 106.5)
+                }
+                f.tick(sink, at: 107.5, system: nil, mic: mode == .both)
+                if mode == .system {
+                    precondition(f.failures.count == 1 && f.failures[0].contains(tr("没有收到系统音频数据", "No system audio data arrived")))
+                } else {
+                    precondition(f.failures.isEmpty && f.warnings.count == 1 && f.warnings[0] != nil)
+                }
+                await sink.finish(padToNow: false)
+                if mode == .both {
+                    let mic = try Data(contentsOf: folder.appendingPathComponent("microphone.wav"))
+                    precondition(mic.dropFirst(44 + 7 * 16_000 * 2).contains { $0 != 0 },
+                                 "Microphone audio after system reconnect failure was lost")
+                }
+                let tap = CoreAudioSystemTap(sink: sink)
+                try await tap.stop()
+                let revived = await tap.reconnect()
+                precondition(!revived, "A late reconnect revived a stopped tap")
+            }
+        }
+        print("PASS: stalled callbacks reconnect first, and failed or exhausted retries preserve the microphone or fail system-only capture")
     }
 
     private static func checkResumedCapture(in directory: URL) async throws {
@@ -347,30 +792,40 @@
         precondition(writer.status == .completed)
     }
 
-    private static func audioSample(amplitudes: [Float], integerPCM: Bool = false) -> CMSampleBuffer {
+    private static func pcmBuffer(amplitudes: [Float], interleaved: Bool, integerPCM: Bool = false,
+                                  rate: Double = 48_000, frames: AVAudioFrameCount = 4_800) -> AVAudioPCMBuffer {
         let channelCount = AVAudioChannelCount(amplitudes.count)
         let commonFormat: AVAudioCommonFormat = integerPCM ? .pcmFormatInt16 : .pcmFormatFloat32
-        let layoutTag = channelCount > 2 ? kAudioChannelLayoutTag_DiscreteInOrder | channelCount : kAudioChannelLayoutTag_Stereo
+        let layoutTag: AudioChannelLayoutTag
+        switch channelCount {
+        case 1: layoutTag = kAudioChannelLayoutTag_Mono
+        case 2: layoutTag = kAudioChannelLayoutTag_Stereo
+        default: layoutTag = kAudioChannelLayoutTag_DiscreteInOrder | channelCount
+        }
         let layout = AVAudioChannelLayout(layoutTag: layoutTag)!
-        let format = AVAudioFormat(commonFormat: commonFormat, sampleRate: 48_000,
-                                   interleaved: integerPCM, channelLayout: layout)
-        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800)!
-        pcm.frameLength = 4800
+        let format = AVAudioFormat(commonFormat: commonFormat, sampleRate: rate, interleaved: interleaved, channelLayout: layout)
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
+        pcm.frameLength = frames
         for (channel, amplitude) in amplitudes.enumerated() {
-            for i in 0..<4800 {
-                let value = Float(sin(Double(i) * 2 * .pi * 440 / 48000)) * amplitude
+            for i in 0..<Int(frames) {
+                let value = Float(sin(Double(i) * 2 * .pi * 440 / rate)) * amplitude
                 if integerPCM {
                     pcm.int16ChannelData![channel][i * pcm.stride] = Int16(value * Float(Int16.max))
                 } else {
-                    pcm.floatChannelData![channel][i] = value
+                    pcm.floatChannelData![channel][i * pcm.stride] = value
                 }
             }
         }
+        return pcm
+    }
+
+    private static func audioSample(amplitudes: [Float], integerPCM: Bool = false) -> CMSampleBuffer {
+        let pcm = pcmBuffer(amplitudes: amplitudes, interleaved: integerPCM, integerPCM: integerPCM)
         var description: CMAudioFormatDescription?
-        precondition(CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: format.streamDescription, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &description) == noErr)
+        precondition(CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: pcm.format.streamDescription, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &description) == noErr)
         var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
-        precondition(CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: description, sampleCount: 4800, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample) == noErr)
+        precondition(CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: description, sampleCount: Int(pcm.frameLength), sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample) == noErr)
         precondition(CMSampleBufferSetDataBufferFromAudioBufferList(sample!, blockBufferAllocator: kCFAllocatorDefault, blockBufferMemoryAllocator: kCFAllocatorDefault, flags: 0, bufferList: pcm.audioBufferList) == noErr)
         precondition(CMSampleBufferMakeDataReady(sample!) == noErr)
         return sample!

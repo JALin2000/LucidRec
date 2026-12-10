@@ -9,6 +9,13 @@ Version 0.4.7 is the first public source snapshot; 0.4.8 adds the first unnotari
 - Disable Hugging Face telemetry and implicit token use in the command-line model installer as well as the app.
 - Correct the SwiftPM macOS deployment declaration for Swift tools 5.10.
 
+## 0.6.2
+
+- Replace `ScreenCaptureKit` (`SCStream`) system-audio capture with a native **CoreAudio Process Tap** (`CATapDescription` + `AudioHardwareCreateProcessTap`) paired with an independent `AVCaptureSession` microphone, fixing silent `system.wav` recordings in Safari WebRTC / Google Meet with AirPods (`VPAUAggregateAudioDevice`) and requiring only macOS **System Audio Recording Only** permission (no Screen Recording permission).
+- Move CoreAudio system-audio capture to a real-time C IOProc (`AudioDeviceCreateIOProcID`) backed by a pre-faulted, lock-free SPSC ring buffer (`Synchronization.Atomic<Int>`) with wait-free triple-buffered format updates and coalesced draining, eliminating HAL IO cycle budget overloads from LucidRec.
+- Add automatic mid-call tap recovery (`CoreAudioSystemTap.reconnect()`) triggered on `kAudioDeviceProcessorOverload`, default output route changes, stalled callbacks, sustained digital silence while another app outputs audio (`kAudioProcessPropertyIsRunningOutput`), or periodic short digital-zero chopping (`SystemAudioChopDetector`), seamlessly healing desynced taps without interrupting the microphone or WAV timeline.
+- Add a mid-call system-audio silence watchdog that warns on persistent dropouts and clears immediately once audio returns, lower the background Python/MLX worker scheduling priority (`.utility` QoS + `nice +10`), and stabilize the footer status label to **Live transcribing** (`实时转写中`) during active recordings.
+
 ## 0.6.1
 
 - Add **same-meeting pause and resume**: stop a meeting and click **Resume recording** later (including after relaunching the app) to append audio and transcript segments seamlessly onto the same meeting, with synchronized silence padding across source switches, multi-take crash recovery (`takeBoundaries`), cumulative playback/export, automatic archiving of earlier second passes, and separate **Resume current meeting** / **New recording** menu bar controls.

@@ -14,6 +14,7 @@ final class AudioDiagnostics: ObservableObject {
     @Published private(set) var systemPassed: Bool?
     @Published private var status: Status?
     @Published private(set) var microphonePermission: AVAuthorizationStatus = .notDetermined
+    // Full screen access is a positive hint. The audio test verifies audio-only access.
     @Published private(set) var screenPermission = false
     @Published private(set) var devices: [MicrophoneChoice] = []
     @Published private(set) var reportFolder: URL?
@@ -33,6 +34,10 @@ final class AudioDiagnostics: ObservableObject {
         case .listening: return tr("请说一句话。测试提示音会验证电脑声音。", "Say a short sentence. A test tone will check computer audio.")
         case .passed: return tr("两路都收到声音。可分别回放确认。", "Both sources received audio. Play each track to confirm.")
         case .checkInputs:
+            if systemPassed == false {
+                return tr("测试已保存。若未录到提示音，请检查输出音量，并在“屏幕与系统音频录制”的“仅系统音频录制”中允许澄录（LucidRec）。若麦克风也无声，请检查输入设备与麦克风权限。",
+                          "Test saved. If the tone is missing, check the output volume and allow LucidRec under Screen & System Audio Recording (System Audio Recording Only). If the microphone track is also silent, check the input device and microphone permission.")
+            }
             return tr("测试已保存。未收到声音的音轨请检查设备、音量或权限后重试。合盖时请使用外接麦克风。",
                       "Test saved. For a silent track, check the device, volume or permissions and retry. Use an external microphone when the lid is closed.")
         case .cancelled: return tr("测试已取消", "Test cancelled")

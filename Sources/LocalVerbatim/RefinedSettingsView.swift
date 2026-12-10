@@ -266,7 +266,7 @@ struct RefinedSettingsView: View {
                     Text(AppIdentity.displayName).uiFont(30, weight: .bold)
                     Text(AppSettings.shared.isChinese ? AppIdentity.englishName : AppIdentity.chineseName).uiFont(12).foregroundStyle(.secondary)
                 }
-                Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.6.1") + tr(" · Mac 试用版", " · Mac preview"))
+                Text((Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.6.2") + tr(" · Mac 试用版", " · Mac preview"))
                 Text(tr("本地双路会议录音，支持普通话、英语和粤语转写。", "Local microphone and system-audio recording with Mandarin, English, and Cantonese transcription."))
                 Text("Qwen3-ASR-1.7B · MLX").uiFont(11).foregroundStyle(.secondary)
                 Text(memorySafetyDescription(percent: settings.options.memoryLimitPercent)).uiFont(11).foregroundStyle(.secondary)

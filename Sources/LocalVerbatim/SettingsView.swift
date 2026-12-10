@@ -49,10 +49,10 @@ struct DiagnosticsPanel: View {
                 Spacer(); Button(tr("系统设置…", "System Settings…")) { diagnostics.openPermissionSettings(microphone: true) }
             }
             HStack {
-                permission(tr("系统音频权限", "System audio permission"), allowed: diagnostics.screenPermission)
+                systemAudioPermission
                 Spacer(); Button(tr("系统设置…", "System Settings…")) { diagnostics.openPermissionSettings(microphone: false) }
             }
-            Text(tr("先花 10 秒试录一下。说一句话，听一声提示音，确认你的声音和电脑里的声音都能正常录进去。更新应用后如果收不到声音，可在系统设置里重新勾选本应用。", "Run a quick 10-second check. Say a short sentence and let the tone play to make sure both your voice and computer audio are captured. After an app update, you may need to re-enable this app in System Settings.")).uiFont(11).foregroundStyle(.secondary)
+            Text(tr("试录 10 秒。说一句话，听一声提示音，确认麦克风和电脑声音都能录进去。可在系统设置的“仅系统音频录制”中授权。", "Run a 10-second check. Say a short sentence and let the tone play to verify both tracks. Grant audio access under System Audio Recording Only in System Settings.")).uiFont(11).foregroundStyle(.secondary)
             HStack {
                 if diagnostics.running {
                     ProgressView().controlSize(.small)
@@ -81,6 +81,23 @@ struct DiagnosticsPanel: View {
     private func permission(_ text: String, allowed: Bool) -> some View {
         Label(text + " · " + (allowed ? tr("已允许", "Allowed") : tr("待授权", "Needs permission")), systemImage: allowed ? "checkmark.circle.fill" : "exclamationmark.circle")
             .uiFont(12).foregroundStyle(allowed ? AppPalette.accent : AppPalette.warning)
+    }
+    private var systemAudioPermission: some View {
+        Group {
+            if diagnostics.systemPassed == true {
+                Label(tr("系统音频权限 · 已验证", "System audio permission · Verified"), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(AppPalette.accent)
+            } else if diagnostics.systemPassed == false {
+                Label(tr("系统音频权限 · 未检测到声音", "System audio permission · No audio detected"), systemImage: "exclamationmark.circle")
+                    .foregroundStyle(AppPalette.warning)
+            } else if diagnostics.screenPermission {
+                Label(tr("系统音频权限 · 已允许", "System audio permission · Allowed"), systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(AppPalette.accent)
+            } else {
+                Label(tr("系统音频权限 · 测试或录音时授权", "System audio permission · Prompted on test or record"), systemImage: "waveform")
+                    .foregroundStyle(.secondary)
+            }
+        }.uiFont(12)
     }
     private func signal(_ text: String, passed: Bool) -> some View {
         Label(text + " · " + (passed ? tr("收到声音", "Audio received") : tr("未检测到声音", "No audio detected")), systemImage: passed ? "checkmark.waveform" : "waveform.slash")

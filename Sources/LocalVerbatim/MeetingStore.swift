@@ -109,7 +109,7 @@ final class MeetingStore: ObservableObject {
                 self.failRefinement(meeting.id, message: message)
             }
         }
-        capture.$error.compactMap { $0 }.sink { [weak self] message in self?.errorMessage = Self.captureMessage(message) }.store(in: &subscriptions)
+        capture.$error.compactMap { $0 }.sink { [weak self] message in self?.errorMessage = message }.store(in: &subscriptions)
         capture.$isRecording.dropFirst().sink { [weak self] running in
             guard let self, !running, self.recordingID != nil, !self.stopping, !self.starting else { return }
             Task { await self.stopRecording() }
@@ -753,7 +753,7 @@ final class MeetingStore: ObservableObject {
                 candidate.captureSources = sources
             }
         } catch {
-            errorMessage = Self.captureMessage(error.localizedDescription)
+            errorMessage = error.localizedDescription
             return
         }
 
@@ -796,7 +796,7 @@ final class MeetingStore: ObservableObject {
                 else { enqueueOriginal(meetings[index]) }
             }
         } catch {
-            errorMessage = error is CancellationError ? nil : Self.captureMessage(error.localizedDescription)
+            errorMessage = error is CancellationError ? nil : error.localizedDescription
             let currentFrames = existingArchiveFrameCount(in: initial.folder)
             if currentFrames > baseFrame {
                 meetings[index].status = "recovered"
@@ -1541,12 +1541,5 @@ final class MeetingStore: ObservableObject {
         await stopRecording()
         engine.terminate()
         stopPlayback()
-    }
-
-    private static func captureMessage(_ message: String) -> String {
-        if message.contains("TCC") || message.localizedCaseInsensitiveContains("user declined") {
-            return "系统音频权限尚未生效。请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许澄录（LucidRec）。重新编译后，可能需要移除旧条目，用“+”重新选择当前应用并重新打开。"
-        }
-        return message
     }
 }

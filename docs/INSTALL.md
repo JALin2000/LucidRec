@@ -8,7 +8,7 @@ Use an Apple Silicon Mac with macOS 15 or later. A 16 GB machine is recommended;
 
 Allow at least 6 GB for the app and one model, with additional space for download work files and recordings. A packaged app contains its own Python runtime. No developer tools or account are needed to use that package.
 
-The [v0.6.1 GitHub release](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.1) provides the LucidRec preview installer. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
+The [v0.6.2 GitHub release](https://github.com/JALin2000/LucidRec/releases/tag/v0.6.2) provides the LucidRec preview installer. Follow the [developer guide](DEVELOPMENT.md) to build LucidRec from source. The preview uses ad-hoc signing and has no Apple notarization. Managed Macs may prohibit opening it.
 
 ## Install the preview DMG
 
@@ -37,7 +37,7 @@ To build instead, follow the [developer guide](DEVELOPMENT.md). The development 
 
 ## Grant permissions and verify both tracks
 
-Allow Microphone and Screen & System Audio Recording when macOS requests them. Wording varies by OS version. ScreenCaptureKit is used to receive system audio; the app does not save screen pictures or video.
+Allow Microphone and System Audio Recording Only (under Screen & System Audio Recording) when macOS requests them. Wording varies by OS version. CoreAudio Process Tap is used to receive system audio; the app does not request Screen Recording permission or save screen pictures or video.
 
 Open **Settings → Recording** and select an input device. Run the **10-second audio test**, say a short sentence, and let its test tone play. Check that **both** sources report audio received, then use the separate Play buttons to confirm their contents. An enabled permission switch alone does not prove a device is delivering samples.
 

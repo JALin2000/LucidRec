@@ -2,10 +2,10 @@ import Foundation
 import Combine
 @preconcurrency import AVFoundation
 import AudioToolbox
-import ScreenCaptureKit
+import CoreAudio
 import CoreMedia
-import CoreGraphics
 import UniformTypeIdentifiers
+import Synchronization
 
 /// A short, on-disk ASR input. Times refer to the shared recording timeline.
 struct AudioChunk: Codable, Sendable, Identifiable {
@@ -84,8 +84,7 @@ private enum CaptureError: LocalizedError {
     }
 }
 
-/// Routes microphone-only recordings through AVFoundation. ScreenCaptureKit
-/// handles system audio and keeps both tracks synchronized in dual-source mode.
+/// Captures system and microphone audio independently on a shared host-clock timeline.
 @MainActor
 final class AudioCapture: ObservableObject {
     @Published private(set) var micLevel: Double = 0
@@ -97,7 +96,7 @@ final class AudioCapture: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var warning: String?
 
-    private var stream: SCStream?
+    private var systemTap: CoreAudioSystemTap?
     private var captureSession: AVCaptureSession?
     private var captureSessionQueue: DispatchQueue?
     private var runtimeErrorObserver: NSObjectProtocol?
@@ -130,32 +129,38 @@ final class AudioCapture: ObservableObject {
 
         do {
             let microphone = sources.includesMicrophone ? try await resolveMicrophone(microphoneID, attempt: attempt) : nil
-            let configuration = sources.includesSystem
-                ? try await screenAudioConfiguration(microphone: microphone, includeOwnAudio: includeOwnAudio, attempt: attempt)
-                : nil
-            let newSink = try CaptureSink(directory: directory, sources: sources, resumeAtFrame: resumeAtFrame)
+            let newSink = try CaptureSink(directory: directory, sources: sources, resumeAtFrame: resumeAtFrame,
+                                          isOtherOutputRunning: {
+                CoreAudioSystemTap.hasActiveOtherOutputProcess(includeOwnAudio: includeOwnAudio)
+            })
             configureCallbacks(for: newSink, onChunk: onChunk)
             sink = newSink
-            if let (filter, configuration) = configuration {
-                let newStream = SCStream(filter: filter, configuration: configuration, delegate: newSink)
-                try newStream.addStreamOutput(newSink, type: .audio, sampleHandlerQueue: newSink.queue)
-                if sources.includesMicrophone {
-                    try newStream.addStreamOutput(newSink, type: .microphone, sampleHandlerQueue: newSink.queue)
+            if sources.includesSystem {
+                let tap = CoreAudioSystemTap(sink: newSink)
+                systemTap = tap
+                try await boundedOperation(seconds: 25, message: tr(
+                    "准备系统音频超时。请在“屏幕与系统音频录制”的“仅系统音频录制”中检查澄录（LucidRec）的权限。",
+                    "System audio setup timed out. Check LucidRec’s permission under Screen & System Audio Recording (System Audio Recording Only)."
+                )) {
+                    try self.checkStart(attempt)
+                    try await tap.prepare(includeOwnAudio: includeOwnAudio)
                 }
-                stream = newStream
-                newSink.setOriginToNow()
-                try await boundedOperation(seconds: 15, message: Self.startTimeout) {
-                    try await newStream.startCapture()
-                    if self.sessionID != attempt || Task.isCancelled {
-                        try? await newStream.stopCapture()
-                        throw CancellationError()
-                    }
-                }
-            } else if let microphone {
-                try await startMicrophoneCapture(microphone, sink: newSink)
+                try checkStart(attempt)
             }
-            try Task.checkCancellation()
-            guard sessionID == attempt else { throw CancellationError() }
+            if let microphone { try prepareMicrophoneCapture(microphone, sink: newSink) }
+            try checkStart(attempt)
+            newSink.setOriginToNow()
+            if let systemTap {
+                try await boundedOperation(seconds: 15, message: Self.startTimeout) {
+                    try self.checkStart(attempt)
+                    try await systemTap.start()
+                }
+                try checkStart(attempt)
+            }
+            if let captureSession, let captureSessionQueue {
+                try await startMicrophoneCapture(captureSession, on: captureSessionQueue, attempt: attempt)
+                try checkStart(attempt)
+            }
             if let error { throw CaptureError.message(error) }
             isRecording = true
             if sources.includesMicrophone {
@@ -183,12 +188,16 @@ final class AudioCapture: ObservableObject {
         tr("音频设备启动超时，请检查设备和权限后重试。", "The audio device did not start in time. Check the device and permissions, then retry.")
     }
 
+    private func checkStart(_ attempt: UUID) throws {
+        try Task.checkCancellation()
+        guard sessionID == attempt else { throw CancellationError() }
+    }
+
     private func resolveMicrophone(_ microphoneID: String, attempt: UUID) async throws -> AVCaptureDevice {
         let allowed = try await boundedOperation(seconds: 30, message: tr("麦克风授权等待超时。请完成系统授权后重试，或打开设置检查权限。", "Microphone permission timed out. Complete the system prompt, then retry or check permissions in Settings.")) {
             await AVCaptureDevice.requestAccess(for: .audio)
         }
-        try Task.checkCancellation()
-        guard sessionID == attempt else { throw CancellationError() }
+        try checkStart(attempt)
         guard allowed else {
             throw CaptureError.message("请在系统设置 → 隐私与安全性 → 麦克风中允许澄录（LucidRec），然后重新开始录音。")
         }
@@ -202,32 +211,7 @@ final class AudioCapture: ObservableObject {
         return microphone
     }
 
-    private func screenAudioConfiguration(microphone: AVCaptureDevice?, includeOwnAudio: Bool, attempt: UUID) async throws -> (SCContentFilter, SCStreamConfiguration) {
-        let content = try await boundedOperation(seconds: 25, message: tr("系统音频授权等待超时。请在设置中检查屏幕与系统音频录制权限，然后重试。", "System audio permission timed out. Check Screen & System Audio Recording in Settings, then retry.")) {
-            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        }
-        try Task.checkCancellation()
-        guard sessionID == attempt else { throw CancellationError() }
-        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() }) ?? content.displays.first else {
-            throw CaptureError.message("没有可用的显示器，无法建立电脑音频采集。")
-        }
-        let filter = SCContentFilter(display: display, excludingApplications: [], exceptingWindows: [])
-        let configuration = SCStreamConfiguration()
-        configuration.width = 2
-        configuration.height = 2
-        configuration.minimumFrameInterval = CMTime(seconds: 1, preferredTimescale: 60)
-        configuration.queueDepth = 3
-        configuration.showsCursor = false
-        configuration.capturesAudio = true
-        configuration.excludesCurrentProcessAudio = !includeOwnAudio
-        configuration.sampleRate = 16_000
-        configuration.channelCount = 1
-        configuration.captureMicrophone = microphone != nil
-        if let microphone { configuration.microphoneCaptureDeviceID = microphone.uniqueID }
-        return (filter, configuration)
-    }
-
-    private func startMicrophoneCapture(_ microphone: AVCaptureDevice, sink: CaptureSink) async throws {
+    private func prepareMicrophoneCapture(_ microphone: AVCaptureDevice, sink: CaptureSink) throws {
         let session = AVCaptureSession()
         let input = try AVCaptureDeviceInput(device: microphone)
         let output = AVCaptureAudioDataOutput()
@@ -252,8 +236,11 @@ final class AudioCapture: ObservableObject {
             let failure = notification.userInfo?[AVCaptureSessionErrorKey] as? Error
             sink?.fail(failure ?? CaptureError.message(tr("麦克风采集发生错误。", "Microphone capture encountered an error.")))
         }
-        sink.setOriginToNow()
+    }
+
+    private func startMicrophoneCapture(_ session: AVCaptureSession, on queue: DispatchQueue, attempt: UUID) async throws {
         try await boundedOperation(seconds: 15, message: Self.startTimeout) {
+            try self.checkStart(attempt)
             let running = await withCheckedContinuation { continuation in
                 queue.async {
                     session.startRunning()
@@ -267,6 +254,21 @@ final class AudioCapture: ObservableObject {
     }
 
     private func configureCallbacks(for sink: CaptureSink, onChunk: @escaping (AudioChunk) -> Void) {
+        sink.queue.sync {
+            sink.onSystemReconnectNeeded = { [weak self, weak sink] in
+                Task { @MainActor in
+                    guard let self, let sink, self.sink === sink, self.stopTask == nil else { return }
+                    guard self.isRecording, let tap = self.systemTap else {
+                        // The microphone can still be starting when the first watchdog tick arrives.
+                        sink.cancelPendingReconnect()
+                        return
+                    }
+                    let ok = await tap.reconnect()
+                    guard self.sink === sink, self.isRecording, self.stopTask == nil else { return }
+                    sink.completeSystemReconnect(succeeded: ok)
+                }
+            }
+        }
         sink.onChunk = { chunk in DispatchQueue.main.async { onChunk(chunk) } }
         sink.onLevel = { [weak self, weak sink] source, level in
             DispatchQueue.main.async {
@@ -291,7 +293,7 @@ final class AudioCapture: ObservableObject {
         sink.onFailure = { [weak self, weak sink] failure in
             DispatchQueue.main.async {
                 guard let self, let sink, self.sink === sink else { return }
-                self.error = "录音已停止：\(failure.localizedDescription)"
+                self.error = tr("录音已停止：", "Recording stopped: ") + failure.localizedDescription
                 if self.isRecording && self.stopTask == nil {
                     Task {
                         if self.sink === sink { await self.stop() }
@@ -302,26 +304,33 @@ final class AudioCapture: ObservableObject {
     }
 
     private func stopBackend(timeout: Double) async throws {
+        sink?.stopWatching()
         if let runtimeErrorObserver { NotificationCenter.default.removeObserver(runtimeErrorObserver) }
         runtimeErrorObserver = nil
-        defer {
-            stream = nil
-            captureSession = nil
-            captureSessionQueue = nil
-        }
+        let tap = systemTap
+        let microphone = captureSession
+        let microphoneQueue = captureSessionQueue
+        systemTap = nil
+        captureSession = nil
+        captureSessionQueue = nil
+
         let message = tr("停止音频设备超时，已保存收到的录音。", "Stopping the audio device timed out; received audio is saved.")
-        if let stream {
-            try await boundedOperation(seconds: timeout, message: message) { try await stream.stopCapture() }
-        } else if let captureSession, let captureSessionQueue {
+        // Even a cancelled start must queue and await both stops. Each backend
+        // serializes teardown behind any in-flight start on its own queue.
+        try await Task { @MainActor in
             try await boundedOperation(seconds: timeout, message: message) {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    captureSessionQueue.async {
-                        if captureSession.isRunning { captureSession.stopRunning() }
-                        continuation.resume()
+                async let stopSystem: Void = tap?.stop() ?? ()
+                if let microphone, let microphoneQueue {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        microphoneQueue.async {
+                            if microphone.isRunning { microphone.stopRunning() }
+                            continuation.resume()
+                        }
                     }
                 }
+                try await stopSystem
             }
-        }
+        }.value
     }
 
     /// Drains the audio callback queue and delivers final chunks before returning.
@@ -358,13 +367,545 @@ final class AudioCapture: ObservableObject {
     }
 }
 
-private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+private final class CoreAudioSystemTap: @unchecked Sendable {
+    // Preserve the same Objective-C block identity for registration and removal.
+    // Passing a Swift closure directly can bridge it to a different block each time.
+    private typealias PropertyListener = @convention(block) (UInt32, UnsafePointer<AudioObjectPropertyAddress>) -> Void
+    private typealias ListenerRegistration = @convention(c) (
+        AudioObjectID, UnsafePointer<AudioObjectPropertyAddress>, DispatchQueue?, @escaping PropertyListener
+    ) -> OSStatus
+    private static let addListener: ListenerRegistration = AudioObjectAddPropertyListenerBlock
+    private static let removeListener: ListenerRegistration = AudioObjectRemovePropertyListenerBlock
+    private static let systemObject = AudioObjectID(kAudioObjectSystemObject)
+    private let controlQueue = DispatchQueue(label: "LocalVerbatim.capture.system", qos: .userInitiated)
+    private final class IOContext: @unchecked Sendable {
+        let ring = SystemTapRingBuffer()
+        let drainSource: DispatchSource & DispatchSourceUserDataAdd
+
+        init(sink: CaptureSink) {
+            drainSource = DispatchSource.makeUserDataAddSource(queue: sink.queue) as! (DispatchSource & DispatchSourceUserDataAdd)
+            drainSource.setEventHandler { [ring, weak sink] in
+                guard let sink else { return }
+                sink.drainSystemAudio(ring)
+            }
+            drainSource.resume()
+        }
+    }
+
+    private var ioContext: IOContext?
+    private static let rtIOProc: AudioDeviceIOProc = { _, _, input, inputTime, _, _, clientData in
+        guard let clientData else { return noErr }
+        // Stop/destroy owns the lifetime. Explicit borrowing avoids ARC across
+        // the framework calls, including when the ring is full.
+        Unmanaged<IOContext>.fromOpaque(clientData)._withUnsafeGuaranteedRef { context in
+            let ts = inputTime.pointee
+            let time = ts.mFlags.contains(.hostTimeValid) && ts.mHostTime > 0
+                ? CMClockMakeHostTimeFromSystemUnits(ts.mHostTime).seconds : Double.nan
+            if context.ring.push(input, presentationTime: time) {
+                // The C entry point behind add(data:) avoids Swift protocol dispatch.
+                __dispatch_source_merge_data(context.drainSource, 1)
+            }
+        }
+        return noErr
+    }
+
+    // kAudioDeviceProcessorOverload is dispatched synchronously from the HAL IO
+    // context, so keep its listener off controlQueue to avoid AB-BA deadlocks
+    // during AudioDeviceStop or teardown.
+    private let overloadQueue = DispatchQueue(label: "LocalVerbatim.capture.system.overload", qos: .userInteractive)
+    private let sink: CaptureSink
+    // Resource IDs and listener registrations belong to the control queue.
+    private var tapID = AudioObjectID(kAudioObjectUnknown)
+    private var aggregateDeviceID = AudioObjectID(kAudioObjectUnknown)
+    private var ioProcID: AudioDeviceIOProcID?
+    private var startAttempted = false
+    private var includeOwnAudio = false
+    // True from successful start until stop, including while recovering the device.
+    private var active = false
+    private var formatListener: PropertyListener?
+    private var restartListener: PropertyListener?
+    private var overloadListener: PropertyListener?
+    private var defaultOutputListener: PropertyListener?
+    private var monitoredOutputDeviceID = AudioObjectID(kAudioObjectUnknown)
+
+    init(sink: CaptureSink) { self.sink = sink }
+
+    deinit {
+        // Only possible if HAL rejected both unregistering the IOProc and
+        // destroying its device. The still-registered callback owns this lifetime.
+        if ioProcID != nil, let ioContext { _ = Unmanaged.passRetained(ioContext) }
+    }
+
+    @MainActor
+    func prepare(includeOwnAudio: Bool) async throws {
+        try await perform {
+            self.includeOwnAudio = includeOwnAudio
+            try self.prepareResources(includeOwnAudio: includeOwnAudio)
+        }
+    }
+
+    @MainActor
+    func start() async throws {
+        try await perform {
+            try self.startIO()
+            self.active = true
+        }
+    }
+
+    private func startIO() throws {
+        guard let ioProcID else {
+            throw CaptureError.message(tr("系统音频设备尚未就绪。", "The system audio device is not ready."))
+        }
+        startAttempted = true
+        try Self.check(AudioDeviceStart(aggregateDeviceID, ioProcID), tr(
+            "无法启动系统音频录制。请在“屏幕与系统音频录制”的“仅系统音频录制”中检查权限。",
+            "Could not start system audio recording. Check permissions under Screen & System Audio Recording (System Audio Recording Only)."
+        ))
+    }
+
+    @MainActor
+    func reconnect() async -> Bool {
+        await withCheckedContinuation { continuation in
+            controlQueue.async {
+                guard self.active else { continuation.resume(returning: false); return }
+                try? self.releaseResources()
+                guard self.ioProcID == nil else { continuation.resume(returning: false); return }
+                do {
+                    try self.prepareResources(includeOwnAudio: self.includeOwnAudio)
+                    try self.startIO()
+                    continuation.resume(returning: true)
+                } catch {
+                    try? self.releaseResources()
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func stop() async throws {
+        try await perform {
+            self.active = false
+            try self.releaseResources()
+        }
+    }
+
+    @MainActor
+    private func perform(_ operation: @escaping () throws -> Void) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            controlQueue.async { continuation.resume(with: Result(catching: operation)) }
+        }
+    }
+
+    private func prepareResources(includeOwnAudio: Bool) throws {
+        let description = CATapDescription(stereoGlobalTapButExcludeProcesses: includeOwnAudio ? [] : Self.currentProcessObjects())
+        description.name = "LucidRecSystemAudioTap"
+        description.uuid = UUID()
+        description.isPrivate = true
+        description.muteBehavior = .unmuted
+        description.isMixdown = true
+        try Self.check(AudioHardwareCreateProcessTap(description, &tapID), tr(
+            "无法建立系统音频采集。请在“屏幕与系统音频录制”的“仅系统音频录制”中检查权限。",
+            "Could not create the system audio tap. Check permissions under Screen & System Audio Recording (System Audio Recording Only)."
+        ))
+
+        let tapID = self.tapID
+        let aggregate: [String: Any] = [
+            kAudioAggregateDeviceNameKey: "LucidRecSystemAudioAggregate",
+            kAudioAggregateDeviceUIDKey: "local.lucidrec.tap.\(UUID().uuidString)",
+            kAudioAggregateDeviceIsPrivateKey: true,
+            kAudioAggregateDeviceIsStackedKey: false,
+            kAudioAggregateDeviceTapAutoStartKey: true,
+            kAudioAggregateDeviceTapListKey: [
+                [
+                    kAudioSubTapUIDKey: description.uuid.uuidString,
+                    kAudioSubTapDriftCompensationKey: true,
+                ]
+            ]
+        ]
+        try Self.check(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateDeviceID),
+                       tr("无法建立系统音频设备。", "Could not create the system audio device."))
+
+        let initialFormat = try Self.initialFormat(of: tapID, reconnecting: active)
+        let ioContext = IOContext(sink: sink)
+        self.ioContext = ioContext
+        ioContext.ring.updateFormat(initialFormat)
+        var formatAddress = Self.address(kAudioTapPropertyFormat)
+        let formatListener: PropertyListener = { [weak ioContext] _, _ in
+            guard let ioContext, let updated = try? Self.readFormat(of: tapID) else { return }
+            ioContext.ring.updateFormat(updated)
+        }
+        try Self.check(Self.addListener(tapID, &formatAddress, controlQueue, formatListener),
+                       tr("无法监听系统音频格式变化。", "Could not monitor system audio format changes."))
+        self.formatListener = formatListener
+
+        var restartAddress = Self.address(kAudioHardwarePropertyServiceRestarted)
+        let restartListener: PropertyListener = { [weak sink] _, _ in
+            sink?.fail(CaptureError.message(tr("macOS 音频服务已重启。请检查音频设备后重新开始录音。",
+                                               "The macOS audio service restarted. Check your audio devices and start recording again.")))
+        }
+        try Self.check(Self.addListener(Self.systemObject, &restartAddress, sink.queue, restartListener),
+                       tr("无法监听 macOS 音频服务。", "Could not monitor the macOS audio service."))
+        self.restartListener = restartListener
+
+        try monitorDisruptions()
+
+        let status = AudioDeviceCreateIOProcID(aggregateDeviceID, Self.rtIOProc,
+                                               Unmanaged.passUnretained(ioContext).toOpaque(), &ioProcID)
+        try Self.check(status, tr("无法接收系统音频数据。", "Could not set up system audio input."))
+    }
+
+    private func monitorDisruptions() throws {
+        let overload: PropertyListener = { [weak sink] _, _ in sink?.noteSystemAudioDisruption() }
+        var overloadAddress = Self.address(kAudioDeviceProcessorOverload)
+        try Self.check(Self.addListener(aggregateDeviceID, &overloadAddress, overloadQueue, overload),
+                       tr("无法监听系统音频设备过载。", "Could not monitor system audio device overloads."))
+        overloadListener = overload
+
+        let routeChanged: PropertyListener = { [weak self, tapID] _, _ in
+            guard let self, self.tapID == tapID, self.defaultOutputListener != nil else { return }
+            self.updateOutputOverloadListener()
+            self.sink.noteSystemAudioDisruption()
+        }
+        var routeAddress = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        try Self.check(Self.addListener(Self.systemObject, &routeAddress, controlQueue, routeChanged),
+                       tr("无法监听默认输出设备。", "Could not monitor default output device changes."))
+        defaultOutputListener = routeChanged
+        updateOutputOverloadListener()
+    }
+
+    private func updateOutputOverloadListener() {
+        guard let overloadListener else { return }
+        var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+        var device = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        let status = AudioObjectGetPropertyData(Self.systemObject, &address, 0, nil, &size, &device)
+        if status != noErr { device = kAudioObjectUnknown }
+        guard device != monitoredOutputDeviceID else { return }
+        _ = removeOutputOverloadListener()
+        address = Self.address(kAudioDeviceProcessorOverload)
+        if device != kAudioObjectUnknown, device != aggregateDeviceID,
+           Self.addListener(device, &address, overloadQueue, overloadListener) == noErr {
+            monitoredOutputDeviceID = device
+        }
+    }
+
+    private func removeOutputOverloadListener() -> OSStatus {
+        guard monitoredOutputDeviceID != kAudioObjectUnknown, let overloadListener else { return noErr }
+        var address = Self.address(kAudioDeviceProcessorOverload)
+        defer { monitoredOutputDeviceID = kAudioObjectUnknown }
+        return Self.removeListener(monitoredOutputDeviceID, &address, overloadQueue, overloadListener)
+    }
+
+    private func releaseResources() throws {
+        var firstError: OSStatus = noErr
+        func record(_ status: OSStatus) {
+            // A service restart can invalidate the device and tap before cleanup.
+            if firstError == noErr, status != kAudioHardwareBadObjectError { firstError = status }
+        }
+        if let defaultOutputListener {
+            var address = Self.address(kAudioHardwarePropertyDefaultOutputDevice)
+            record(Self.removeListener(Self.systemObject, &address, controlQueue, defaultOutputListener))
+            self.defaultOutputListener = nil
+        }
+        record(removeOutputOverloadListener())
+        if let overloadListener {
+            var address = Self.address(kAudioDeviceProcessorOverload)
+            record(Self.removeListener(aggregateDeviceID, &address, overloadQueue, overloadListener))
+            self.overloadListener = nil
+        }
+        if let ioProcID {
+            if startAttempted { record(AudioDeviceStop(aggregateDeviceID, ioProcID)) }
+            let status = AudioDeviceDestroyIOProcID(aggregateDeviceID, ioProcID)
+            if status != noErr && status != kAudioHardwareBadObjectError {
+                // Keep the callback context alive unless HAL invalidated either
+                // the registration or its device. A later stop can retry cleanup.
+                let destroyed = AudioHardwareDestroyAggregateDevice(aggregateDeviceID)
+                if destroyed != kAudioHardwareBadObjectError {
+                    try Self.check(destroyed, tr("无法完全释放系统音频设备。", "Could not fully release the system audio device."))
+                }
+                aggregateDeviceID = kAudioObjectUnknown
+            }
+            self.ioProcID = nil
+        }
+        startAttempted = false
+        if let formatListener {
+            var address = Self.address(kAudioTapPropertyFormat)
+            record(Self.removeListener(tapID, &address, controlQueue, formatListener))
+            self.formatListener = nil
+        }
+        if let restartListener {
+            var address = Self.address(kAudioHardwarePropertyServiceRestarted)
+            record(Self.removeListener(Self.systemObject, &address, sink.queue, restartListener))
+            self.restartListener = nil
+        }
+        if let ioContext {
+            ioContext.drainSource.cancel()
+            // The sink requests reconnect asynchronously. It never waits on controlQueue.
+            sink.queue.sync { sink.drainSystemAudio(ioContext.ring) }
+            self.ioContext = nil
+        }
+        if aggregateDeviceID != kAudioObjectUnknown {
+            record(AudioHardwareDestroyAggregateDevice(aggregateDeviceID))
+            aggregateDeviceID = kAudioObjectUnknown
+        }
+        if tapID != kAudioObjectUnknown {
+            record(AudioHardwareDestroyProcessTap(tapID))
+            tapID = kAudioObjectUnknown
+        }
+        try Self.check(firstError, tr("无法完全释放系统音频设备。", "Could not fully release the system audio device."))
+    }
+
+    private static func address(_ selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal,
+                                   mElement: kAudioObjectPropertyElementMain)
+    }
+
+    private static func currentProcessObjects() -> [AudioObjectID] {
+        var processID = getpid()
+        var objectID = AudioObjectID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioObjectID>.size)
+        var address = address(kAudioHardwarePropertyTranslatePIDToProcessObject)
+        let status = AudioObjectGetPropertyData(systemObject, &address, UInt32(MemoryLayout<pid_t>.size),
+                                                &processID, &size, &objectID)
+        return status == noErr && objectID != kAudioObjectUnknown ? [objectID] : []
+    }
+
+    static func hasActiveOtherOutputProcess(includeOwnAudio: Bool) -> Bool {
+        let excluded = includeOwnAudio ? [] : currentProcessObjects()
+        var listAddress = address(kAudioHardwarePropertyProcessObjectList)
+        var size: UInt32 = 0
+        let stride = MemoryLayout<AudioObjectID>.stride
+        guard AudioObjectGetPropertyDataSize(systemObject, &listAddress, 0, nil, &size) == noErr,
+              size > 0, Int(size).isMultiple(of: stride) else { return false }
+        var processes = [AudioObjectID](repeating: kAudioObjectUnknown, count: Int(size) / stride)
+        let status = processes.withUnsafeMutableBytes {
+            AudioObjectGetPropertyData(systemObject, &listAddress, 0, nil, &size, $0.baseAddress!)
+        }
+        guard status == noErr else { return false }
+        var runningAddress = address(kAudioProcessPropertyIsRunningOutput)
+        for process in processes.prefix(Int(size) / stride) where !excluded.contains(process) {
+            var running: UInt32 = 0
+            var bytes = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(process, &runningAddress, 0, nil, &bytes, &running) == noErr else { continue }
+            if running != 0 { return true }
+        }
+        return false
+    }
+
+    private static func initialFormat(of tapID: AudioObjectID, reconnecting: Bool) throws -> AudioStreamBasicDescription {
+        // The new tap can briefly report a bad object while CoreAudio initializes it.
+        for _ in 0..<(reconnecting ? 3 : 9) {
+            if let format = try? readFormat(of: tapID) { return format }
+            Thread.sleep(forTimeInterval: reconnecting ? 0.005 : 0.025)
+        }
+        return try readFormat(of: tapID)
+    }
+
+    private static func readFormat(of tapID: AudioObjectID) throws -> AudioStreamBasicDescription {
+        var address = address(kAudioTapPropertyFormat)
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        try check(AudioObjectGetPropertyData(tapID, &address, 0, nil, &size, &format),
+                  tr("无法读取系统音频格式。", "Could not read the system audio format."))
+        guard format.mSampleRate.isFinite, format.mSampleRate > 0, format.mChannelsPerFrame > 0 else {
+            throw CaptureError.message(tr("系统音频格式无效。", "The system audio format is invalid."))
+        }
+        return format
+    }
+
+    private static func check(_ status: OSStatus, _ message: String) throws {
+        guard status == noErr else { throw CaptureError.message("\(message) (CoreAudio \(status))") }
+    }
+}
+
+/// One HAL producer and one sink-queue consumer. A slot belongs to the
+/// consumer until its handler returns, including during converter flushes.
+final class SystemTapRingBuffer: @unchecked Sendable {
+    private struct Slot {
+        var presentationTime = Double.nan
+        var asbd = AudioStreamBasicDescription()
+        var planeCount = 0
+    }
+
+    private struct Plane {
+        var channels: UInt32 = 0
+        var byteOffset = 0
+        var byteSize: UInt32 = 0
+    }
+
+    private let slotCount: Int
+    private let maxPlanes: Int
+    private let maxSlotBytes: Int
+    private let bufferOffset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
+    private let slotStride: Int
+    private let slab: UnsafeMutableRawPointer
+    private let slots: UnsafeMutablePointer<Slot>
+    private let planes: UnsafeMutablePointer<Plane>
+    private let tempList: UnsafeMutableAudioBufferListPointer
+    private let writeIndex = Atomic<Int>(0)
+    private let readIndex = Atomic<Int>(0)
+    let droppedCount = Atomic<Int>(0)
+
+    // The writer and reader each own a slot. Exchange ownership through a
+    // third slot so even two rapid publications cannot overwrite a live read.
+    private let formats: UnsafeMutablePointer<AudioStreamBasicDescription>
+    private var writerFormatSlot = 1
+    private var readerFormatSlot = 2
+    private let activeFormatSlot = Atomic<Int>(0)
+    private static let unpublishedToReader = 4
+
+    init(slotCount: Int = 64, maxPlanes: Int = 8, maxSlotBytes: Int = 65_536) {
+        precondition(slotCount >= 2 && maxPlanes > 0 && maxSlotBytes > 0)
+        self.slotCount = slotCount
+        self.maxPlanes = maxPlanes
+        self.maxSlotBytes = maxSlotBytes
+        slotStride = (maxSlotBytes + 15) & ~15
+        let capacity = slotCount * slotStride
+        slab = .allocate(byteCount: capacity, alignment: 16)
+        memset(slab, 0, capacity) // Touch the PCM pages before starting IO.
+        slots = .allocate(capacity: slotCount)
+        slots.initialize(repeating: Slot(), count: slotCount)
+        planes = .allocate(capacity: slotCount * maxPlanes)
+        planes.initialize(repeating: Plane(), count: slotCount * maxPlanes)
+        formats = .allocate(capacity: 3)
+        formats.initialize(repeating: AudioStreamBasicDescription(), count: 3)
+        tempList = AudioBufferList.allocate(maximumBuffers: maxPlanes)
+    }
+
+    deinit {
+        free(tempList.unsafeMutablePointer)
+        formats.deallocate()
+        planes.deallocate()
+        slots.deallocate()
+        slab.deallocate()
+    }
+
+    // Single writer on the control queue.
+    func updateFormat(_ asbd: AudioStreamBasicDescription) {
+        formats[writerFormatSlot] = asbd
+        let previous = activeFormatSlot.exchange(writerFormatSlot | Self.unpublishedToReader,
+                                                 ordering: .acquiringAndReleasing)
+        writerFormatSlot = previous & ~Self.unpublishedToReader
+    }
+
+    // Single reader in the IOProc. Usually only an atomic load is needed.
+    func currentFormat() -> AudioStreamBasicDescription {
+        if activeFormatSlot.load(ordering: .acquiring) & Self.unpublishedToReader != 0 {
+            let latest = activeFormatSlot.exchange(readerFormatSlot, ordering: .acquiringAndReleasing)
+            readerFormatSlot = latest & ~Self.unpublishedToReader
+        }
+        return formats[readerFormatSlot]
+    }
+
+    func push(_ list: UnsafePointer<AudioBufferList>, presentationTime: Double) -> Bool {
+        let w = writeIndex.load(ordering: .relaxed)
+        let r = readIndex.load(ordering: .acquiring)
+        guard w &- r < slotCount else {
+            droppedCount.wrappingAdd(1, ordering: .relaxed)
+            return false
+        }
+        let count = Int(list.pointee.mNumberBuffers)
+        guard count > 0, count <= maxPlanes else { return false }
+        let input = UnsafeRawPointer(list).advanced(by: bufferOffset).assumingMemoryBound(to: AudioBuffer.self)
+        let slot = Int(UInt(bitPattern: w) % UInt(slotCount))
+        let base = slab.advanced(by: slot * slotStride)
+        var offset = 0
+        for i in 0..<count {
+            let plane = input[i]
+            let size = Int(plane.mDataByteSize)
+            offset = (offset + 15) & ~15
+            guard let data = plane.mData, size > 0, size <= maxSlotBytes - offset else { return false }
+            memcpy(base.advanced(by: offset), data, size)
+            planes[slot * maxPlanes + i] = Plane(channels: plane.mNumberChannels, byteOffset: offset,
+                                                 byteSize: plane.mDataByteSize)
+            offset += size
+        }
+        slots[slot] = Slot(presentationTime: presentationTime, asbd: currentFormat(), planeCount: count)
+        writeIndex.store(w &+ 1, ordering: .releasing)
+        return true
+    }
+
+    @discardableResult
+    func drain(handler: (UnsafePointer<AudioBufferList>, AudioStreamBasicDescription, Double) -> Void) -> Int {
+        var r = readIndex.load(ordering: .relaxed)
+        var drained = 0
+        while r != writeIndex.load(ordering: .acquiring) {
+            let slot = Int(UInt(bitPattern: r) % UInt(slotCount))
+            let metadata = slots[slot]
+            let base = slab.advanced(by: slot * slotStride)
+            tempList.unsafeMutablePointer.pointee.mNumberBuffers = UInt32(metadata.planeCount)
+            for i in 0..<metadata.planeCount {
+                let plane = planes[slot * maxPlanes + i]
+                tempList[i] = AudioBuffer(mNumberChannels: plane.channels, mDataByteSize: plane.byteSize,
+                                          mData: base.advanced(by: plane.byteOffset))
+            }
+            handler(tempList.unsafePointer, metadata.asbd, metadata.presentationTime)
+            r = r &+ 1
+            readIndex.store(r, ordering: .releasing)
+            drained += 1
+        }
+        return drained
+    }
+}
+
+/// Counts short digital-zero holes bounded by audible samples in 16 kHz mono PCM.
+struct SystemAudioChopDetector {
+    let digitalZeroThreshold: Float = 0.000_02
+    let audibleThreshold: Float = 0.002
+    let minZeroGapFrames = 64
+    let maxZeroGapFrames = 960
+
+    private var hadAudibleBeforeZero = false
+    private var zeroRunFrames = 0
+    private var pendingHole = false
+    private var chopTimestamps: [Double] = []
+
+    mutating func observe(_ samples: [Float], at now: Double) -> (chopsLast1s: Int, chopsLast2s: Int) {
+        for sample in samples {
+            let level = abs(sample)
+            if level <= digitalZeroThreshold {
+                zeroRunFrames = min(zeroRunFrames + 1, maxZeroGapFrames + 1)
+                if zeroRunFrames > maxZeroGapFrames {
+                    hadAudibleBeforeZero = false
+                    pendingHole = false
+                }
+            } else {
+                // A resampled edge can cross the quantization floor several
+                // times. Only a sustained zero run separates audible segments.
+                if (minZeroGapFrames...maxZeroGapFrames).contains(zeroRunFrames) {
+                    pendingHole = hadAudibleBeforeZero
+                    hadAudibleBeforeZero = false
+                }
+                zeroRunFrames = 0
+                if level >= audibleThreshold {
+                    if pendingHole { chopTimestamps.append(now) }
+                    pendingHole = false
+                    hadAudibleBeforeZero = true
+                }
+            }
+        }
+        chopTimestamps.removeAll { $0 < now - 2 }
+        let first = chopTimestamps.firstIndex { $0 >= now - 1 } ?? chopTimestamps.endIndex
+        return (chopTimestamps.count - first, chopTimestamps.count)
+    }
+
+    mutating func reset() {
+        hadAudibleBeforeZero = false
+        zeroRunFrames = 0
+        pendingHole = false
+        chopTimestamps.removeAll(keepingCapacity: true)
+    }
+}
+
+private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "LocalVerbatim.capture.audio", qos: .userInitiated)
     var onChunk: ((AudioChunk) -> Void)?
     var onLevel: ((String, Double) -> Void)?
     var onFrames: ((String, Int64) -> Void)?
     var onFailure: ((Error) -> Void)?
     var onWarning: ((String?) -> Void)?
+    var onSystemReconnectNeeded: (() -> Void)?
     private var tracks: [String: CaptureTrack] = [:]
     private var inactiveArchives: [PCM16WaveWriter] = []
     private let baseFrame: Int64
@@ -372,13 +913,54 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, AVC
     private var origin = 0.0
     private var finished = false
     private var failed = false
-    private var microphoneWatchdog: DispatchSourceTimer?
+    private var watchdog: DispatchSourceTimer?
+    private let systemOnlyQuietThreshold: Double
+    private let dualSystemQuietThreshold: Double
+    private let midCallQuietWarningThreshold: Double
+    private let postDisruptionReconnectDelay: Double
+    private let midCallReconnectDelay: Double
+    private let reconnectCooldown: Double
+    private let chopReconnectCooldown: Double
+    private let maxChopReconnectsInWindow: Int
+    private let chopWindowSeconds: Double
+    private var chopDetector = SystemAudioChopDetector()
+    private var chopReconnectTimestamps: [Double] = []
+    private var lastChopReconnect = 0.0
+    private var systemChopDetected = false
+    private let maxReconnectsWithoutSignal: Int
+    private let isOtherOutputRunning: () -> Bool
+    private let hostTime: () -> Double
+    private var lastSystemDisruption = 0.0
+    private var lastSystemReconnect = 0.0
+    private var systemReconnectInFlight = false
+    private var systemReconnectCountSinceSignal = 0
+    private var systemReconnectFailed = false
     private var lastMicSignal = 0.0
+    private var lastSystemSignal = 0.0
     private var quietMicWarning = false
+    private var quietSystemWarning = false
 
-    init(directory: URL, sources: CaptureSourceMode, resumeAtFrame: Int64? = nil) throws {
+    init(directory: URL, sources: CaptureSourceMode, resumeAtFrame: Int64? = nil,
+         systemOnlyQuietThreshold: Double = 12, dualSystemQuietThreshold: Double = 25,
+         midCallQuietWarningThreshold: Double = 45, postDisruptionReconnectDelay: Double = 4,
+         midCallReconnectDelay: Double = 35, reconnectCooldown: Double = 45, maxReconnectsWithoutSignal: Int = 3,
+         chopReconnectCooldown: Double = 15, maxChopReconnectsInWindow: Int = 4, chopWindowSeconds: Double = 180,
+         isOtherOutputRunning: @escaping () -> Bool = { false },
+         hostTime: @escaping () -> Double = { CMClockGetTime(CMClockGetHostTimeClock()).seconds }) throws {
         baseFrame = max(0, resumeAtFrame ?? 0)
         isResuming = resumeAtFrame != nil
+        self.systemOnlyQuietThreshold = systemOnlyQuietThreshold
+        self.dualSystemQuietThreshold = dualSystemQuietThreshold
+        self.midCallQuietWarningThreshold = midCallQuietWarningThreshold
+        self.postDisruptionReconnectDelay = postDisruptionReconnectDelay
+        self.midCallReconnectDelay = midCallReconnectDelay
+        self.reconnectCooldown = reconnectCooldown
+        self.chopReconnectCooldown = chopReconnectCooldown
+        self.maxChopReconnectsInWindow = maxChopReconnectsInWindow
+        self.chopWindowSeconds = chopWindowSeconds
+        self.maxReconnectsWithoutSignal = maxReconnectsWithoutSignal
+        self.isOtherOutputRunning = isOtherOutputRunning
+        self.hostTime = hostTime
         super.init()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let chunkDirectory = MeetingFiles.chunks(in: directory)
@@ -405,34 +987,128 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, AVC
 
     func setOriginToNow() {
         // Called before capture starts, before callbacks can enter the queue.
-        origin = CMClockGetTime(CMClockGetHostTimeClock()).seconds
-        guard tracks["microphone"] != nil else { return }
+        origin = hostTime()
         let watchdog = DispatchSource.makeTimerSource(queue: queue)
-        watchdog.schedule(deadline: .now() + 5, repeating: 1)
+        watchdog.schedule(deadline: .now() + 1, repeating: 1)
         watchdog.setEventHandler { [weak self] in
-            guard let self, !self.finished, !self.failed, let mic = self.tracks["microphone"] else { return }
-            let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
-            if mic.receivedFrames == 0 || now - mic.lastReceivedTime > 5 {
-                self.failed = true
-                let message = self.tracks["system"] != nil
-                    ? "麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音；电脑音频已保留。"
-                    : tr("麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音。", "No microphone audio arrived. Check the input device and microphone permission, then retry.")
-                self.onFailure?(CaptureError.message(message))
-            } else if now - max(self.origin, self.lastMicSignal) >= 8 && !self.quietMicWarning {
-                self.quietMicWarning = true
-                self.onWarning?("麦克风持续没有声音。使用 MacBook 内置麦克风时请打开屏幕上盖，并检查静音和输入设备。录音仍在继续。")
-            }
+            guard let self else { return }
+            self.checkAudio(now: self.hostTime())
         }
-        microphoneWatchdog = watchdog
+        self.watchdog = watchdog
         watchdog.resume()
     }
 
-    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        switch type {
-        case .audio: handleSampleBuffer(sampleBuffer, source: "system")
-        case .microphone: handleSampleBuffer(sampleBuffer, source: "microphone")
-        default: break
+    func noteSystemAudioDisruption(at timestamp: Double? = nil) {
+        let now = timestamp ?? hostTime()
+        queue.async { self.recordSystemAudioDisruption(at: now) }
+    }
+
+    func recordSystemAudioDisruption(at timestamp: Double) {
+        lastSystemDisruption = max(lastSystemDisruption, timestamp)
+    }
+
+    func completeSystemReconnect(succeeded: Bool, at timestamp: Double? = nil) {
+        queue.async {
+            guard !self.finished, !self.failed else { return }
+            self.systemReconnectInFlight = false
+            let now = timestamp ?? self.hostTime()
+            self.lastSystemReconnect = now
+            if self.systemChopDetected { self.lastChopReconnect = now }
+            if succeeded { self.chopDetector.reset() }
+            self.systemReconnectFailed = !succeeded
+            if !succeeded {
+                if self.tracks["microphone"] == nil {
+                    self.reportFailure(Self.missingSystemAudio)
+                } else if !self.quietSystemWarning {
+                    self.quietSystemWarning = true
+                    self.refreshWarning()
+                }
+            }
         }
+    }
+
+    func cancelPendingReconnect() {
+        queue.async {
+            self.systemReconnectInFlight = false
+            self.lastSystemReconnect = 0
+            self.systemReconnectCountSinceSignal = 0
+        }
+    }
+
+    // Runs on the audio queue, including when tests supply a simulated time.
+    func checkAudio(now: Double) {
+        guard !finished, !failed else { return }
+        let elapsed = now - origin
+        let microphone = tracks["microphone"]
+        let system = tracks["system"]
+        if let microphone, elapsed >= 5,
+           microphone.receivedFrames == 0 || now - microphone.lastReceivedTime > 5 {
+            let message = system != nil
+                ? tr("麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音；电脑音频已保留。",
+                     "No microphone audio arrived. Check the input device and microphone permission, then retry. System audio is retained.")
+                : tr("麦克风没有传入音频数据。请检查系统输入设备和麦克风权限后重新录音。",
+                     "No microphone audio arrived. Check the input device and microphone permission, then retry.")
+            reportFailure(CaptureError.message(message))
+            return
+        }
+        if let system, system.receivedFrames == 0, elapsed > 5 {
+            reportFailure(Self.missingSystemAudio)
+            return
+        }
+
+        let wasQuietMic = quietMicWarning
+        let wasQuietSystem = quietSystemWarning
+        if microphone != nil, now - max(origin, lastMicSignal) >= 8 { quietMicWarning = true }
+        if let system, system.receivedFrames > 0 {
+            let stalled = now - system.lastReceivedTime > 5
+            lazy var outputRunning = isOtherOutputRunning()
+            if !systemReconnectInFlight {
+                let attemptsLeft = systemReconnectCountSinceSignal < maxReconnectsWithoutSignal
+                let cooldownOver = lastSystemReconnect == 0 || now - lastSystemReconnect >= reconnectCooldown
+                let afterDisruption = lastSystemDisruption > lastSystemSignal &&
+                    now - lastSystemDisruption >= postDisruptionReconnectDelay
+                let sustainedSilence = now - max(origin, lastSystemSignal) >= midCallReconnectDelay &&
+                    (microphone == nil || lastMicSignal > origin || lastSystemSignal > origin)
+                if attemptsLeft, cooldownOver, let onSystemReconnectNeeded,
+                   stalled || ((afterDisruption || sustainedSilence) && outputRunning) {
+                    systemReconnectInFlight = true
+                    systemReconnectCountSinceSignal += 1
+                    lastSystemReconnect = now
+                    onSystemReconnectNeeded()
+                } else if stalled, !attemptsLeft {
+                    if microphone == nil { reportFailure(Self.missingSystemAudio); return }
+                    quietSystemWarning = true
+                }
+            }
+
+            if lastSystemSignal == 0 {
+                let threshold = microphone == nil ? systemOnlyQuietThreshold : dualSystemQuietThreshold
+                if elapsed >= threshold, microphone == nil || lastMicSignal > origin { quietSystemWarning = true }
+            } else if !quietSystemWarning, systemReconnectFailed ||
+                        (now - lastSystemSignal >= midCallQuietWarningThreshold &&
+                         (microphone == nil || (lastMicSignal > lastSystemSignal && outputRunning))) {
+                quietSystemWarning = true
+            }
+        }
+        if quietMicWarning != wasQuietMic || quietSystemWarning != wasQuietSystem { refreshWarning() }
+    }
+
+    private static var missingSystemAudio: CaptureError {
+        .message(tr("没有收到系统音频数据。请检查输出设备，并在“屏幕与系统音频录制”的“仅系统音频录制”中允许澄录（LucidRec）。",
+                    "No system audio data arrived. Check the output device and allow LucidRec under Screen & System Audio Recording (System Audio Recording Only)."))
+    }
+
+    private func refreshWarning() {
+        var warnings: [String] = []
+        if quietMicWarning {
+            warnings.append(tr("麦克风持续没有声音。使用 MacBook 内置麦克风时请打开屏幕上盖，并检查静音和输入设备。录音仍在继续。",
+                               "The microphone has been silent. Open the MacBook lid when using its built-in microphone and check mute and input selection. Recording continues."))
+        }
+        if quietSystemWarning {
+            warnings.append(tr("当前没有检测到电脑声音。请检查播放和输出设备，并在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”的“仅系统音频录制”中允许澄录（LucidRec）。录音仍在继续。",
+                               "Computer audio is silent. Check playback, the output device, and LucidRec’s permission under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only). Recording continues."))
+        }
+        onWarning?(warnings.isEmpty ? nil : warnings.joined(separator: "\n"))
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -440,18 +1116,74 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, AVC
     }
 
     func handleSampleBuffer(_ sampleBuffer: CMSampleBuffer, source: String) {
-        guard !finished, !failed, sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
+        receive(source: source, presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds) {
+            try $0.convert(sampleBuffer, averagingChannels: true)
+        }
+    }
+
+    func drainSystemAudio(_ ring: SystemTapRingBuffer) {
+        ring.drain { list, asbd, time in
+            handleAudioBufferList(list, asbd: asbd, presentationTime: time, source: "system")
+        }
+    }
+
+    func handleAudioBufferList(_ audioBufferList: UnsafePointer<AudioBufferList>, asbd: AudioStreamBasicDescription,
+                               presentationTime: Double, source: String) {
+        receive(source: source, presentationTime: presentationTime) {
+            try $0.convert(audioBufferList: audioBufferList, asbd: asbd, averagingChannels: true)
+        }
+    }
+
+    private func observeSystemAudio(_ samples: [Float], at now: Double) {
+        let (chops1s, chops2s) = chopDetector.observe(samples, at: now)
+        let afterRecentDisruption = lastSystemDisruption > 0 && now - lastSystemDisruption <= 10
+        let chopped = (afterRecentDisruption && chops1s >= 6) || chops2s >= 12
+        if chopped {
+            systemChopDetected = true
+            chopReconnectTimestamps.removeAll { $0 < now - chopWindowSeconds }
+            if !systemReconnectInFlight, let onSystemReconnectNeeded,
+               lastChopReconnect == 0 || now - lastChopReconnect >= chopReconnectCooldown,
+               chopReconnectTimestamps.count < maxChopReconnectsInWindow {
+                systemReconnectInFlight = true
+                lastSystemReconnect = now
+                lastChopReconnect = now
+                chopReconnectTimestamps.append(now)
+                chopDetector.reset()
+                onSystemReconnectNeeded()
+            }
+        }
+        guard samples.contains(where: { abs($0) > 0.0001 }) else { return }
+        // Chopped audio is audible. Keep the silence watchdog from issuing a
+        // second reconnect while the chop-specific cooldown or cap is active.
+        lastSystemSignal = now
+        if !systemReconnectInFlight && chops2s == 0 { systemChopDetected = false }
+        guard !systemChopDetected else { return }
+        systemReconnectCountSinceSignal = 0
+        systemReconnectFailed = false
+        if quietSystemWarning {
+            quietSystemWarning = false
+            refreshWarning()
+        }
+    }
+
+    private func receive(source: String, presentationTime: Double, convert: (CaptureTrack) throws -> [Float]) {
+        guard !finished, !failed else { return }
         guard let track = tracks[source] else { return }
         do {
-            let samples = try track.convert(sampleBuffer, averagingChannels: source == "microphone")
+            let samples = try convert(track)
             guard !samples.isEmpty else { return }
-            let presentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer).seconds
-            let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
+            let now = hostTime()
             track.receivedFrames += Int64(samples.count)
             track.lastReceivedTime = now
-            if source == "microphone" && samples.contains(where: { abs($0) > 0.0001 }) {
+            if source == "system" {
+                observeSystemAudio(samples, at: now)
+            } else if source == "microphone", samples.contains(where: { abs($0) > 0.0001 }) {
                 lastMicSignal = now
-                if quietMicWarning { quietMicWarning = false; onWarning?(nil) }
+                if quietMicWarning {
+                    quietMicWarning = false
+                    refreshWarning()
+                }
             }
             // Use host-clock timestamps when available. The fallback protects
             // file sizes if a driver uses another clock or supplies bad timestamps.
@@ -466,38 +1198,46 @@ private final class CaptureSink: NSObject, SCStreamOutput, SCStreamDelegate, AVC
                 onFrames?(source, track.receivedFrames)
             }
         } catch {
-            failed = true
-            onFailure?(error)
+            reportFailure(error)
         }
-    }
-
-    func stream(_ stream: SCStream, didStopWithError error: Error) {
-        fail(error)
     }
 
     func fail(_ error: Error) {
-        queue.async {
-            guard !self.finished, !self.failed else { return }
-            self.failed = true
-            self.onFailure?(error)
-        }
+        queue.async { self.reportFailure(error) }
+    }
+
+    private func reportFailure(_ error: Error) {
+        guard !finished, !failed else { return }
+        failed = true
+        onFailure?(error)
+    }
+
+    func stopWatching() {
+        queue.async { self.cancelWatchdog() }
+    }
+
+    private func cancelWatchdog() {
+        watchdog?.cancel()
+        watchdog = nil
     }
 
     func finish(padToNow: Bool, stoppedAt: Double? = nil) async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             queue.async {
                 if !self.finished {
-                    self.finished = true
-                    self.microphoneWatchdog?.cancel()
-                    self.microphoneWatchdog = nil
-                    let ending = max(0, (stoppedAt ?? CMClockGetTime(CMClockGetHostTimeClock()).seconds) - self.origin)
+                    self.cancelWatchdog()
+                    let ending = max(0, (stoppedAt ?? self.hostTime()) - self.origin)
                     if padToNow, !self.failed, ending > 2, let microphone = self.tracks["microphone"], microphone.receivedFrames == 0 {
-                        self.failed = true
                         let message = self.tracks["system"] != nil
-                            ? "本次录音没有收到麦克风数据，电脑音频已保留。请检查输入设备与麦克风权限。"
+                            ? tr("本次录音没有收到麦克风数据，电脑音频已保留。请检查输入设备与麦克风权限。",
+                                 "This recording received no microphone data. System audio is retained. Check the input device and microphone permission.")
                             : tr("本次录音没有收到麦克风数据。请检查输入设备与麦克风权限。", "This recording received no microphone data. Check the input device and microphone permission.")
-                        self.onFailure?(CaptureError.message(message))
+                        self.reportFailure(CaptureError.message(message))
                     }
+                    if padToNow, ending > 2, self.tracks["system"]?.receivedFrames == 0 {
+                        self.reportFailure(Self.missingSystemAudio)
+                    }
+                    self.finished = true
                     if !padToNow && self.tracks.values.allSatisfy({ $0.receivedFrames == 0 }) {
                         for track in self.tracks.values {
                             do { try track.rollbackToInitial() }
@@ -553,7 +1293,7 @@ private final class CaptureTrack {
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false)!
     private var converter: AVAudioConverter?
     private var floatConverter: AVAudioConverter?
-    private var inputFormat: AVAudioFormat?
+    private var sourceFormat: AVAudioFormat?
     private var rolling: [Float] = []
     private var rollingStart: Int64 = 0
     private(set) var writtenFrames: Int64 = 0
@@ -580,20 +1320,17 @@ private final class CaptureTrack {
     }
 
     func convert(_ sampleBuffer: CMSampleBuffer, averagingChannels: Bool = false) throws -> [Float] {
-        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer) else {
-            throw CaptureError.message("音频设备没有提供有效的 PCM 格式。")
+        let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard frameCount > 0 else { return [] }
+        guard let description = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description) else {
+            throw Self.invalidPCMFormat
         }
         let format: AVAudioFormat
-        if let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description),
-           asbd.pointee.mChannelsPerFrame > 2, CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: nil) == nil,
-           let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | asbd.pointee.mChannelsPerFrame),
-           let discreteFormat = AVAudioFormat(streamDescription: asbd, channelLayout: layout) {
-            // Preserve every input channel when a multichannel device omits speaker labels.
-            format = discreteFormat
-        } else if let describedFormat = AVAudioFormat(cmAudioFormatDescription: description) as AVAudioFormat? {
-            format = describedFormat
+        if CMAudioFormatDescriptionGetChannelLayout(description, sizeOut: nil) == nil {
+            format = try Self.pcmFormat(asbd.pointee)
         } else {
-            throw CaptureError.message("音频设备没有提供有效的 PCM 格式。")
+            format = AVAudioFormat(cmAudioFormatDescription: description)
         }
         var requiredSize = 0
         var retainedBlock: CMBlockBuffer?
@@ -611,17 +1348,63 @@ private final class CaptureTrack {
             sampleBuffer, bufferListSizeNeededOut: nil, bufferListOut: bufferList,
             bufferListSize: requiredSize, blockBufferAllocator: nil, blockBufferMemoryAllocator: nil,
             flags: UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment), blockBufferOut: &retainedBlock)
-        guard readStatus == noErr,
-              let input = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: bufferList, deallocator: nil) else {
+        guard readStatus == noErr else {
             throw CaptureError.message("读取音频采样失败（\(readStatus)）。")
         }
-        input.frameLength = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
         // Keep the retained block alive while reading the no-copy PCM buffer.
         defer { withExtendedLifetime(retainedBlock) {} }
-        guard averagingChannels, format.channelCount > 1 else { return try convert(input) }
+        return try convert(audioBufferList: bufferList, format: format, frameLimit: frameCount,
+                           averagingChannels: averagingChannels)
+    }
 
+    func convert(audioBufferList: UnsafePointer<AudioBufferList>, asbd: AudioStreamBasicDescription,
+                 averagingChannels: Bool) throws -> [Float] {
+        try convert(audioBufferList: audioBufferList, format: Self.pcmFormat(asbd), averagingChannels: averagingChannels)
+    }
+
+    private static var invalidPCMFormat: CaptureError {
+        .message(tr("音频设备没有提供有效的 PCM 格式。", "The audio device did not provide a valid PCM format."))
+    }
+
+    private static func pcmFormat(_ asbd: AudioStreamBasicDescription) throws -> AVAudioFormat {
+        var asbd = asbd
+        // Preserve every input channel on devices without speaker labels.
+        let layout = asbd.mChannelsPerFrame > 2
+            ? AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | asbd.mChannelsPerFrame) : nil
+        guard asbd.mFormatID == kAudioFormatLinearPCM, asbd.mSampleRate.isFinite, asbd.mSampleRate > 0,
+              asbd.mChannelsPerFrame > 0, asbd.mBytesPerFrame > 0,
+              let format = AVAudioFormat(streamDescription: &asbd, channelLayout: layout) else {
+            throw invalidPCMFormat
+        }
+        return format
+    }
+
+    private func convert(audioBufferList: UnsafePointer<AudioBufferList>, format: AVAudioFormat,
+                         frameLimit: Int = .max, averagingChannels: Bool) throws -> [Float] {
+        let asbd = format.streamDescription.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM, asbd.mBytesPerFrame > 0 else { throw Self.invalidPCMFormat }
+        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: audioBufferList))
+        let channelsPerBuffer = format.isInterleaved ? format.channelCount : 1
+        let bufferCount = format.isInterleaved ? 1 : Int(format.channelCount)
+        // A route change can deliver a buffer with the old layout before the
+        // format listener runs. Skip a layout that cannot match the format.
+        guard buffers.count == bufferCount, let first = buffers.first,
+              buffers.allSatisfy({ $0.mData != nil && $0.mNumberChannels == channelsPerBuffer &&
+                  $0.mDataByteSize == first.mDataByteSize }) else { return [] }
+        // In planar audio mBytesPerFrame and mDataByteSize describe one plane.
+        let frames = min(frameLimit, Int(first.mDataByteSize / asbd.mBytesPerFrame))
+        guard frames > 0 else { return [] }
+        guard let input = AVAudioPCMBuffer(pcmFormat: format, bufferListNoCopy: audioBufferList, deallocator: nil),
+              frames <= input.frameCapacity else { throw Self.invalidPCMFormat }
+        input.frameLength = AVAudioFrameCount(frames)
+        guard averagingChannels, format.channelCount > 1 else { return try resample(input, sourceFormat: format) }
+        return try resample(averageChannels(input), sourceFormat: format)
+    }
+
+    private func averageChannels(_ input: AVAudioPCMBuffer) throws -> AVAudioPCMBuffer {
         // Decode all channels before mixing, so right-only or other isolated
         // channel content survives even if a mono reader would select channel 0.
+        let format = input.format
         let mixingError = CaptureError.message(tr("无法混合音频声道。", "Could not mix the audio channels."))
         let mixingInput: AVAudioPCMBuffer
         if input.floatChannelData != nil {
@@ -658,22 +1441,24 @@ private final class CaptureTrack {
             for channel in 0..<channelCount { sum += channels[channel][offset] }
             output[frame] = sum / divisor
         }
-        return try convert(mono)
+        return mono
     }
 
     func rollbackToInitial() throws { try archive.rollbackToInitial() }
 
-    private func convert(_ input: AVAudioPCMBuffer) throws -> [Float] {
+    private func resample(_ input: AVAudioPCMBuffer, sourceFormat: AVAudioFormat) throws -> [Float] {
         let format = input.format
         var pending: [Float] = []
-        if inputFormat != format {
+        if self.sourceFormat != sourceFormat || converter?.inputFormat != format {
             pending = try drainConverter()
-            inputFormat = format
+            self.sourceFormat = sourceFormat
             converter = AVAudioConverter(from: format, to: targetFormat)
             converter?.downmix = true
             converter?.primeMethod = .none
         }
-        guard let converter else { throw CaptureError.message("无法将麦克风格式转换为 16 kHz 音频。") }
+        guard let converter else {
+            throw CaptureError.message(tr("无法将输入格式转换为 16 kHz 音频。", "Could not convert the input format to 16 kHz audio."))
+        }
 
         let capacity = AVAudioFrameCount(ceil(Double(input.frameLength) * Self.rate / format.sampleRate)) + 256
         guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
@@ -758,7 +1543,7 @@ private final class CaptureTrack {
             if status == .endOfStream || output.frameLength == 0 { break }
         }
         self.converter = nil
-        inputFormat = nil
+        sourceFormat = nil
         return samples
     }
 

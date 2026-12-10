@@ -17,7 +17,7 @@ git clone https://github.com/JALin2000/LucidRec.git
 cd LucidRec
 ```
 
-以下命令均在此目录执行，其中包含 `Package.swift` 和 `setup.command`。v0.6.1 提供明确标注未经公证的预览安装包，见[安装说明](INSTALL.zh-CN.md)。提交修改前请阅读[参与贡献](../CONTRIBUTING.md)。
+以下命令均在此目录执行，其中包含 `Package.swift` 和 `setup.command`。v0.6.2 提供明确标注未经公证的预览安装包，见[安装说明](INSTALL.zh-CN.md)。提交修改前请阅读[参与贡献](../CONTRIBUTING.md)。
 
 ## 开发版应用
 
@@ -93,7 +93,7 @@ python3 scripts/check_source_release.py .
 
 ## 架构与可复现性
 
-SwiftUI/AppKit 负责桌面界面，ScreenCaptureKit 和 AVFoundation 采集音频。独立 Python 进程通过 MLX 推理，使用 JSON 行协议通信。独立安装版将设置和会议保存在应用包之外；一份模型串行处理两条音轨的有限长度片段。
+SwiftUI/AppKit 负责桌面界面，CoreAudio Process Tap 和 AVFoundation 采集音频。独立 Python 进程通过 MLX 推理，使用 JSON 行协议通信。独立安装版将设置和会议保存在应用包之外；一份模型串行处理两条音轨的有限长度片段。
 
 开发环境的 `requirements.lock.txt` 固定完整依赖版本。独立安装包另外使用 [`scripts/runtime-artifacts.json`](../scripts/runtime-artifacts.json)，固定 CPython 的官方来源与 SHA-256，以及具体 macOS arm64 wheel 的官方来源、大小和 SHA-256；准备脚本校验后离线安装。独立包只提供本应用的 Qwen3-ASR、16 kHz 单声道数组识别流程，会移除未使用的 SciPy、测试数据和打包工具。它不是完整 MLX Audio SDK：上游元数据保留了 SciPy 依赖声明，应用验证器明确核对这一个已知差异；开发环境仍安装完整依赖。
 

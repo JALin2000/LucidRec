@@ -20,8 +20,10 @@ func preloadSpeechHelp() -> String {
 /// Localizes app-owned status/error text from older persisted jobs. Transcript
 /// content, user titles, notes and terminology are never passed to this function.
 func userFacingError(_ value: String) -> String {
-    if value.localizedCaseInsensitiveContains("TCC") || value.localizedCaseInsensitiveContains("user declined") {
-        return tr("系统音频权限尚未生效。请打开“设置 → 录音”，检查屏幕与系统音频录制权限。更新应用后可能需要在系统设置中重新添加当前应用。", "System audio permission is not active. Open Settings → Recording and check Screen & System Audio Recording. After an app update, you may need to re-add the current app in System Settings.")
+    if value.localizedCaseInsensitiveContains("TCC") || value.localizedCaseInsensitiveContains("user declined") ||
+        value.hasPrefix("系统音频权限尚未生效。") || value.hasPrefix("System audio permission is not active.") {
+        return tr("系统音频权限尚未生效。请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”的“仅系统音频录制”中允许澄录（LucidRec）。更新应用后可能需要重新添加当前应用。",
+                  "System audio permission is not active. Allow LucidRec under System Settings → Privacy & Security → Screen & System Audio Recording (System Audio Recording Only). After an app update, you may need to re-add the current app.")
     }
     // Normalize the name in archived errors before presenting either language.
     var result = value.replacingOccurrences(of: "本地逐字稿（LocalVerbatim）", with: "澄录（LucidRec）")
@@ -51,7 +53,6 @@ func userFacingError(_ value: String) -> String {
         ("不是澄录（LucidRec）的 16 kHz 单声道 PCM16 WAV。", "is not a LucidRec 16kHz mono PCM16 WAV."),
         ("恢复窗口超出音频边界。", "The recovery window exceeds the audio bounds."),
         ("音频文件在恢复过程中被截断。", "The audio file was truncated during recovery."),
-        ("系统音频权限尚未生效。请在“系统设置 → 隐私与安全性 → 屏幕与系统音频录制”中允许澄录（LucidRec）。重新编译后，可能需要移除旧条目，用“+”重新选择当前应用并重新打开。", "System audio permission is not active. Allow LucidRec in System Settings → Privacy & Security → Screen & System Audio Recording. If permission stays inactive after updating, add the current app and reopen it."),
         ("请在系统设置 → 隐私与安全性 → 麦克风中允许澄录（LucidRec），然后重新开始录音。", "Allow LucidRec in System Settings → Privacy & Security → Microphone, then retry."),
         ("没有找到可用的麦克风。请在系统设置 → 声音 → 输入中选择输入设备。", "The selected microphone is unavailable. Choose a connected input in Settings → Recording."),
         ("没有可用的显示器，无法建立电脑音频采集。", "No display is available to initialize system audio capture."),

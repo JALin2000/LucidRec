@@ -45,6 +45,9 @@ import SwiftUI
         let currentError = "clip.wav 不是澄录（LucidRec）的 16 kHz 单声道 PCM16 WAV。"
         let englishError = "clip.wav is not a LucidRec 16kHz mono PCM16 WAV."
         precondition(userFacingError(legacyError) == englishError && userFacingError(currentError) == englishError)
+        let permissionError = userFacingError("System audio permission is not active. Check Screen & System Audio Recording.")
+        precondition(permissionError.contains("Screen & System Audio Recording (System Audio Recording Only)"))
+        precondition(userFacingError("TCC: user declined") == permissionError)
         precondition(AppIdentity.bundleIdentifier == "local.localscribe.meeting-recorder")
         precondition(AppIdentity.dataDirectoryName == "LocalScribe" && MeetingFiles.workingDirectory == ".localverbatim")
         for (value, scheme): (String, ColorScheme?) in [
@@ -153,6 +156,7 @@ import SwiftUI
         precondition(FillerReducer.reduce("嗯嗯嗯，啊。") == "")
         precondition(AppSettings.shared.update { $0.interfaceLanguage = "zh-Hans" })
         precondition(AppIdentity.displayName == "澄录" && userFacingError(legacyError) == currentError)
+        precondition(userFacingError("TCC: user declined").contains("“仅系统音频录制”"))
         var imported = Meeting()
         imported.segments = [TranscriptSegment(id: "media", source: "imported", start: 2, end: 5, text: "媒体内容", language: "Chinese")]
         for format in ["txt", "md"] {

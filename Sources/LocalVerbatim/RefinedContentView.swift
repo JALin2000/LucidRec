@@ -1037,14 +1037,21 @@ private struct RefinedFooterBar: View {
         .overlay(alignment: .top) { Rectangle().fill(AppPalette.hairline).frame(height: 1).allowsHitTesting(false) }
     }
 
+    private var modelStatusLabel: String {
+        if store.recording && (engine.state == "模型已就绪" || engine.state == "正在转写") {
+            return tr("实时转写中", "Live transcribing")
+        }
+        return userFacingError(engine.state)
+    }
+
     private var modelStatus: some View {
         HStack(spacing: 7) {
             Circle()
                 .fill(engine.hasRunningProcess && !engine.ready ? AppPalette.warning : Color.secondary.opacity(engine.ready ? 1 : 0.55))
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
-            Text(userFacingError(engine.state))
-                .lineLimit(1).help(userFacingError(engine.state))
+            Text(modelStatusLabel)
+                .lineLimit(1).help(modelStatusLabel)
             FooterModelButton(store: store)
             if engine.ready && engine.pendingCount == 0 && !store.recording {
                 Button { engine.unload() } label: {

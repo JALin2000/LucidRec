@@ -17,7 +17,7 @@ git clone https://github.com/JALin2000/LucidRec.git
 cd LucidRec
 ```
 
-Run the commands below from this directory, which contains `Package.swift` and `setup.command`. v0.6.1 has an explicitly unnotarized preview installer; see the [installation guide](INSTALL.md). See [Contributing](../CONTRIBUTING.md) before submitting changes.
+Run the commands below from this directory, which contains `Package.swift` and `setup.command`. v0.6.2 has an explicitly unnotarized preview installer; see the [installation guide](INSTALL.md). See [Contributing](../CONTRIBUTING.md) before submitting changes.
 
 ## Development app
 
@@ -93,7 +93,7 @@ Include only the approved source/documentation/license files when preparing an a
 
 ## Architecture and reproducibility
 
-SwiftUI/AppKit own the desktop UI; ScreenCaptureKit and AVFoundation receive audio. A separate Python process runs MLX inference and communicates through JSON lines. Settings and user recordings live outside a standalone app bundle. One model processes bounded audio windows from both tracks serially.
+SwiftUI/AppKit own the desktop UI; CoreAudio Process Tap and AVFoundation receive audio. A separate Python process runs MLX inference and communicates through JSON lines. Settings and user recordings live outside a standalone app bundle. One model processes bounded audio windows from both tracks serially.
 
 The development `requirements.lock.txt` pins the full dependency versions. Standalone packages additionally use [`scripts/runtime-artifacts.json`](../scripts/runtime-artifacts.json), pinning official CPython by URL/SHA-256 and specific macOS arm64 wheels by URL/size/SHA-256. Preparation verifies the downloads and installs offline. The standalone app supports its Qwen3-ASR/16 kHz mono-array recognition path; it removes unused SciPy, test data and build tools. It is not the full MLX Audio SDK: upstream metadata retains its broader SciPy requirement, and the app verifier checks this one documented gap. Development still installs the complete dependency set.
 

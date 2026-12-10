@@ -86,7 +86,7 @@ cat > "$stage/安装说明 - Read me.txt" <<'TEXT'
 升级前请备份完整录音库（含隐藏文件）。0.4.5 起自动按日期和会议名整理目录。
 如果旧模型内置于应用包，请保留旧应用并在向导中导入其模型文件夹，避免重新下载。
 首次启动跟随系统语言。按向导选择并下载 BF16（约 4.08 GB）或 8 位量化版（约 2.47 GB）。
-录音与识别在本机完成。需要麦克风及屏幕与系统音频录制授权；不保存屏幕画面。
+录音与识别在本机完成。需要麦克风及“仅系统音频录制”授权；无需屏幕录制权限，不保存屏幕画面。
 适用于 Apple Silicon Mac，macOS 15 或更新版本。Windows 尚未适配。
 
 Drag LucidRec to Applications, then open it from Applications.
@@ -96,8 +96,8 @@ meeting folders are organized by date and title. The app reuses recordings and s
 Models in the user cache are reused; for older builds with bundled weights, import
 its model folder using the setup guide. If a local model is unavailable, the guide
 offers BF16 (4.08 GB) and 8-bit (2.47 GB) downloads. Recordings and transcription stay local.
-Microphone and Screen & System Audio Recording permissions are needed;
-screen images are not saved. Apple Silicon, macOS 15 or later.
+Microphone and System Audio Recording Only permissions are needed;
+Screen Recording permission is not requested and screen images are not saved. Apple Silicon, macOS 15 or later.
 TEXT
 if [ "$package_preview" = 1 ]; then
   cat >> "$stage/安装说明 - Read me.txt" <<'TEXT'

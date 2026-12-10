@@ -125,7 +125,9 @@ final class TranscriptionEngine: ObservableObject {
         exitGroup.enter()
         child.terminationHandler = { _ in exitGroup.leave() }
         do {
+            child.qualityOfService = .utility
             try child.run()
+            _ = setpriority(PRIO_PROCESS, id_t(child.processIdentifier), 10)
             process = child
             input = stdin.fileHandleForWriting
             exitGroup.enter()
