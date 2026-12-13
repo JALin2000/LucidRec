@@ -130,11 +130,20 @@ final class AudioCapture: ObservableObject {
         do {
             let microphone = sources.includesMicrophone ? try await resolveMicrophone(microphoneID, attempt: attempt) : nil
             let newSink = try CaptureSink(directory: directory, sources: sources, resumeAtFrame: resumeAtFrame,
-                                          isOtherOutputRunning: {
+                                          acceptingAudio: false, isOtherOutputRunning: {
                 CoreAudioSystemTap.hasActiveOtherOutputProcess(includeOwnAudio: includeOwnAudio)
             })
             configureCallbacks(for: newSink, onChunk: onChunk)
             sink = newSink
+            // Start the microphone before the tap can wait for system audio writers.
+            if let microphone {
+                try prepareMicrophoneCapture(microphone, sink: newSink)
+                try checkStart(attempt)
+                if let captureSession, let captureSessionQueue {
+                    try await startMicrophoneCapture(captureSession, on: captureSessionQueue, attempt: attempt)
+                    try checkStart(attempt)
+                }
+            }
             if sources.includesSystem {
                 let tap = CoreAudioSystemTap(sink: newSink)
                 systemTap = tap
@@ -147,9 +156,7 @@ final class AudioCapture: ObservableObject {
                 }
                 try checkStart(attempt)
             }
-            if let microphone { try prepareMicrophoneCapture(microphone, sink: newSink) }
-            try checkStart(attempt)
-            newSink.setOriginToNow()
+            newSink.setOriginToNow(startWatchdog: false)
             if let systemTap {
                 try await boundedOperation(seconds: 15, message: Self.startTimeout) {
                     try self.checkStart(attempt)
@@ -157,11 +164,8 @@ final class AudioCapture: ObservableObject {
                 }
                 try checkStart(attempt)
             }
-            if let captureSession, let captureSessionQueue {
-                try await startMicrophoneCapture(captureSession, on: captureSessionQueue, attempt: attempt)
-                try checkStart(attempt)
-            }
             if let error { throw CaptureError.message(error) }
+            newSink.startWatching()
             isRecording = true
             if sources.includesMicrophone {
                 deviceTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -259,7 +263,7 @@ final class AudioCapture: ObservableObject {
                 Task { @MainActor in
                     guard let self, let sink, self.sink === sink, self.stopTask == nil else { return }
                     guard self.isRecording, let tap = self.systemTap else {
-                        // The microphone can still be starting when the first watchdog tick arrives.
+                        // Audio callbacks can detect chopped audio while the tap is still starting.
                         sink.cancelPendingReconnect()
                         return
                     }
@@ -900,6 +904,7 @@ struct SystemAudioChopDetector {
 
 private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     let queue = DispatchQueue(label: "LocalVerbatim.capture.audio", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Bool>()
     var onChunk: ((AudioChunk) -> Void)?
     var onLevel: ((String, Double) -> Void)?
     var onFrames: ((String, Int64) -> Void)?
@@ -911,8 +916,10 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
     private let baseFrame: Int64
     private let isResuming: Bool
     private var origin = 0.0
+    private var acceptingAudio: Bool
     private var finished = false
     private var failed = false
+    private var watchdogOrigin: Double?
     private var watchdog: DispatchSourceTimer?
     private let systemCallbackTimeout: Double
     private let systemOnlyQuietThreshold: Double
@@ -944,6 +951,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
     private var quietSystemWarning = false
 
     init(directory: URL, sources: CaptureSourceMode, resumeAtFrame: Int64? = nil,
+         acceptingAudio: Bool = true,
          systemCallbackTimeout: Double = 5,
          systemOnlyQuietThreshold: Double = 12, dualSystemQuietThreshold: Double = 25,
          midCallQuietWarningThreshold: Double = 45, postDisruptionReconnectDelay: Double = 4,
@@ -953,6 +961,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
          hostTime: @escaping () -> Double = { CMClockGetTime(CMClockGetHostTimeClock()).seconds }) throws {
         baseFrame = max(0, resumeAtFrame ?? 0)
         isResuming = resumeAtFrame != nil
+        self.acceptingAudio = acceptingAudio
         self.systemCallbackTimeout = systemCallbackTimeout
         self.systemOnlyQuietThreshold = systemOnlyQuietThreshold
         self.dualSystemQuietThreshold = dualSystemQuietThreshold
@@ -967,6 +976,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
         self.isOtherOutputRunning = isOtherOutputRunning
         self.hostTime = hostTime
         super.init()
+        queue.setSpecific(key: queueKey, value: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let chunkDirectory = MeetingFiles.chunks(in: directory)
         try FileManager.default.createDirectory(at: chunkDirectory, withIntermediateDirectories: true)
@@ -990,9 +1000,32 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
         }
     }
 
-    func setOriginToNow() {
-        // Called before capture starts, before callbacks can enter the queue.
-        origin = hostTime()
+    func setOriginToNow(startWatchdog: Bool = true) {
+        syncOnQueue {
+            guard !finished, !failed else { return }
+            origin = hostTime()
+            acceptingAudio = true
+            cancelWatchdog()
+            watchdogOrigin = startWatchdog ? origin : nil
+            if startWatchdog { scheduleWatchdog() }
+        }
+    }
+
+    func startWatching() {
+        syncOnQueue {
+            guard !finished, !failed else { return }
+            watchdogOrigin = hostTime()
+            scheduleWatchdog()
+        }
+    }
+
+    private func syncOnQueue(_ operation: () -> Void) {
+        if DispatchQueue.getSpecific(key: queueKey) == true { operation() }
+        else { queue.sync(execute: operation) }
+    }
+
+    private func scheduleWatchdog() {
+        guard watchdog == nil else { return }
         let watchdog = DispatchSource.makeTimerSource(queue: queue)
         watchdog.schedule(deadline: .now() + 1, repeating: 1)
         watchdog.setEventHandler { [weak self] in
@@ -1042,8 +1075,8 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
 
     // Runs on the audio queue, including when tests supply a simulated time.
     func checkAudio(now: Double) {
-        guard !finished, !failed else { return }
-        let elapsed = now - origin
+        guard !finished, !failed, let watchdogOrigin else { return }
+        let elapsed = now - watchdogOrigin
         let microphone = tracks["microphone"]
         let system = tracks["system"]
         if let microphone, elapsed >= 5,
@@ -1059,7 +1092,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
 
         let wasQuietMic = quietMicWarning
         let wasQuietSystem = quietSystemWarning
-        if microphone != nil, now - max(origin, lastMicSignal) >= 8 { quietMicWarning = true }
+        if microphone != nil, now - max(watchdogOrigin, lastMicSignal) >= 8 { quietMicWarning = true }
         if let system {
             let callbacksQuiet = system.receivedFrames == 0 || now - system.lastReceivedTime > systemCallbackTimeout
             lazy var outputRunning = isOtherOutputRunning()
@@ -1079,8 +1112,8 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
                 let cooldownOver = lastSystemReconnect == 0 || now - lastSystemReconnect >= reconnectCooldown
                 let afterDisruption = !callbacksQuiet && lastSystemDisruption > lastSystemSignal &&
                     now - lastSystemDisruption >= postDisruptionReconnectDelay
-                let sustainedSilence = !callbacksQuiet && now - max(origin, lastSystemSignal) >= midCallReconnectDelay &&
-                    (microphone == nil || lastMicSignal > origin || lastSystemSignal > origin)
+                let sustainedSilence = !callbacksQuiet && now - max(watchdogOrigin, lastSystemSignal) >= midCallReconnectDelay &&
+                    (microphone == nil || lastMicSignal > watchdogOrigin || lastSystemSignal > watchdogOrigin)
                 if attemptsLeft, cooldownOver, let onSystemReconnectNeeded,
                    stalled || ((afterDisruption || sustainedSilence) && outputRunning) {
                     systemReconnectInFlight = true
@@ -1097,9 +1130,9 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
                 if systemReconnectFailed && outputRunning { quietSystemWarning = true }
             } else if lastSystemSignal == 0 {
                 let threshold = microphone == nil ? systemOnlyQuietThreshold : dualSystemQuietThreshold
-                if elapsed >= threshold, microphone == nil || lastMicSignal > origin { quietSystemWarning = true }
+                if elapsed >= threshold, microphone == nil || lastMicSignal > watchdogOrigin { quietSystemWarning = true }
             } else if !quietSystemWarning, systemReconnectFailed ||
-                        (now - lastSystemSignal >= midCallQuietWarningThreshold &&
+                        (now - max(watchdogOrigin, lastSystemSignal) >= midCallQuietWarningThreshold &&
                          (microphone == nil || (lastMicSignal > lastSystemSignal && outputRunning))) {
                 quietSystemWarning = true
             }
@@ -1182,7 +1215,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
     }
 
     private func receive(source: String, presentationTime: Double, convert: (CaptureTrack) throws -> [Float]) {
-        guard !finished, !failed else { return }
+        guard acceptingAudio, !finished, !failed else { return }
         guard let track = tracks[source] else { return }
         do {
             let samples = try convert(track)

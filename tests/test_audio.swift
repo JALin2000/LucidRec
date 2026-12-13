@@ -86,6 +86,7 @@
         try await checkMidCallSilence(in: directory)
         try await checkStalledReconnect(in: directory)
         try await checkSingleSourceSinks(in: directory)
+        try await checkDeferredWatchdog(in: directory)
         try await checkResumedCapture(in: directory)
         try await checkResumeRollback(in: directory)
         try checkAppendRepairsHeader(in: directory)
@@ -702,8 +703,21 @@
         try writer.append([Float](repeating: 0.25, count: 16_000))
         try writer.close()
         let original = try Data(contentsOf: micURL)
-        let sink = try CaptureSink(directory: folder, sources: .both, resumeAtFrame: 20_000)
-        sink.onChunk = { _ in preconditionFailure("Padding emitted an ASR chunk") }
+        let sink = try CaptureSink(directory: folder, sources: .both, resumeAtFrame: 20_000,
+                                   acceptingAudio: false, hostTime: { 100 })
+        sink.onChunk = { _ in preconditionFailure("A paused sink emitted an ASR chunk") }
+        sink.onFrames = { _, _ in preconditionFailure("A paused sink counted audio frames") }
+        sink.onLevel = { _, _ in preconditionFailure("A paused sink updated an audio meter") }
+        sink.onFailure = { preconditionFailure($0.localizedDescription) }
+        let microphoneBefore = try Data(contentsOf: micURL)
+        let systemBefore = try Data(contentsOf: systemURL)
+        sink.queue.sync {
+            let sample = audioSample(amplitudes: [0.4], presentationTime: CMTime(value: 100, timescale: 1))
+            for _ in 0..<3 { sink.handleSampleBuffer(sample, source: "microphone") }
+        }
+        let microphoneWhilePaused = try Data(contentsOf: micURL)
+        let systemWhilePaused = try Data(contentsOf: systemURL)
+        precondition(microphoneWhilePaused == microphoneBefore && systemWhilePaused == systemBefore)
         await sink.finish(padToNow: false)
         let after = try Data(contentsOf: micURL)
         precondition(after == original && !FileManager.default.fileExists(atPath: systemURL.path))
@@ -719,7 +733,44 @@
         let micAfter = try Data(contentsOf: micURL)
         let systemAfter = try Data(contentsOf: systemURL)
         precondition(micAfter == original && systemAfter == invalid)
-        print("PASS: failed resume restores the original WAV and removes a newly created source")
+        print("PASS: pre-start microphone buffers are dropped and failed resume rolls back both WAVs")
+    }
+
+    private static func checkDeferredWatchdog(in directory: URL) async throws {
+        let folder = directory.appendingPathComponent("deferred-watchdog")
+        var now = 100.0
+        var failures: [String] = []
+        let sink = try CaptureSink(directory: folder, sources: .both, acceptingAudio: false, hostTime: { now })
+        sink.onFailure = { failures.append($0.localizedDescription) }
+        sink.queue.sync {
+            let microphone = audioSample(amplitudes: [0.4], presentationTime: CMTime(value: 100, timescale: 1))
+            sink.handleSampleBuffer(microphone, source: "microphone")
+
+            now = 110
+            sink.setOriginToNow(startWatchdog: false)
+            now = 110.1
+            let system = pcmBuffer(amplitudes: [0.5], interleaved: false, rate: 16_000, frames: 1_600)
+            sink.handleAudioBufferList(system.audioBufferList, asbd: system.format.streamDescription.pointee,
+                                       presentationTime: now, source: "system")
+
+            now = 116
+            sink.checkAudio(now: now)
+            precondition(failures.isEmpty, "The watchdog ran during startup")
+            sink.startWatching()
+            now = 120.5
+            sink.checkAudio(now: now)
+            precondition(failures.isEmpty, "The watchdog charged startup time to the microphone grace period")
+            now = 121.1
+            sink.checkAudio(now: now)
+            precondition(failures.count == 1 && failures[0].contains(tr("麦克风没有传入音频数据", "No microphone audio arrived")))
+        }
+        await sink.finish(padToNow: false)
+
+        let pcm = try Data(contentsOf: folder.appendingPathComponent("system.wav")).dropFirst(44)
+        let onset = 1_600 * 2 // 0.1 s of 16 kHz PCM16.
+        precondition(pcm.prefix(onset).allSatisfy { $0 == 0 })
+        precondition(pcm.dropFirst(onset).prefix(4).contains { $0 != 0 }, "System audio must align to the capture origin")
+        print("PASS: capture starts at its own timeline origin and the watchdog gets a full startup grace period")
     }
 
     private static func checkAppendRepairsHeader(in directory: URL) throws {
@@ -921,11 +972,11 @@
         return pcm
     }
 
-    private static func audioSample(amplitudes: [Float], integerPCM: Bool = false) -> CMSampleBuffer {
+    private static func audioSample(amplitudes: [Float], integerPCM: Bool = false, presentationTime: CMTime = .zero) -> CMSampleBuffer {
         let pcm = pcmBuffer(amplitudes: amplitudes, interleaved: integerPCM, integerPCM: integerPCM)
         var description: CMAudioFormatDescription?
         precondition(CMAudioFormatDescriptionCreate(allocator: kCFAllocatorDefault, asbd: pcm.format.streamDescription, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &description) == noErr)
-        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 48000), presentationTimeStamp: presentationTime, decodeTimeStamp: .invalid)
         var sample: CMSampleBuffer?
         precondition(CMSampleBufferCreate(allocator: kCFAllocatorDefault, dataBuffer: nil, dataReady: false, makeDataReadyCallback: nil, refcon: nil, formatDescription: description, sampleCount: Int(pcm.frameLength), sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 0, sampleSizeArray: nil, sampleBufferOut: &sample) == noErr)
         precondition(CMSampleBufferSetDataBufferFromAudioBufferList(sample!, blockBufferAllocator: kCFAllocatorDefault, blockBufferMemoryAllocator: kCFAllocatorDefault, flags: 0, bufferList: pcm.audioBufferList) == noErr)

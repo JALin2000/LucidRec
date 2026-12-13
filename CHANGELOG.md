@@ -13,6 +13,7 @@ Version 0.4.7 is the first public source snapshot; 0.4.8 adds the first unnotari
 
 - Fix dual-source and system-only recordings automatically stopping after ~5 seconds when started before a meeting begins (while no macOS application is outputting audio yet): allow CoreAudio Process Tap to remain cleanly in idle standby while `kAudioProcessPropertyIsRunningOutput` reports no active output, and begin capturing seamlessly aligned on the shared WAV timeline once playback starts.
 - Scope missing-callback and stalled-tap detection to continuous active system playback (`>= 5 s` with no callbacks), preserving microphone recording with a warning-only fallback in dual-source mode and avoiding false stop errors when ending a recording during idle standby.
+- Fix dual-source startup and first-run Audio Diagnostics hanging or timing out (~10–15 s) on a silent Mac (including AirPods HFP): start `AVCaptureSession` microphone capture before preparing the CoreAudio Process Tap, ignore pre-start microphone buffers during permission prompts so failed starts roll back cleanly, and arm the watchdog only after all audio backends are running.
 
 ## 0.6.2
 
