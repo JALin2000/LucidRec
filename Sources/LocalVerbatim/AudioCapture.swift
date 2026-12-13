@@ -914,6 +914,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
     private var finished = false
     private var failed = false
     private var watchdog: DispatchSourceTimer?
+    private let systemCallbackTimeout: Double
     private let systemOnlyQuietThreshold: Double
     private let dualSystemQuietThreshold: Double
     private let midCallQuietWarningThreshold: Double
@@ -935,12 +936,15 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
     private var systemReconnectInFlight = false
     private var systemReconnectCountSinceSignal = 0
     private var systemReconnectFailed = false
+    private var otherOutputActiveSince: Double?
+    private var sawOtherOutputWithoutSystemFrames = false
     private var lastMicSignal = 0.0
     private var lastSystemSignal = 0.0
     private var quietMicWarning = false
     private var quietSystemWarning = false
 
     init(directory: URL, sources: CaptureSourceMode, resumeAtFrame: Int64? = nil,
+         systemCallbackTimeout: Double = 5,
          systemOnlyQuietThreshold: Double = 12, dualSystemQuietThreshold: Double = 25,
          midCallQuietWarningThreshold: Double = 45, postDisruptionReconnectDelay: Double = 4,
          midCallReconnectDelay: Double = 35, reconnectCooldown: Double = 45, maxReconnectsWithoutSignal: Int = 3,
@@ -949,6 +953,7 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
          hostTime: @escaping () -> Double = { CMClockGetTime(CMClockGetHostTimeClock()).seconds }) throws {
         baseFrame = max(0, resumeAtFrame ?? 0)
         isResuming = resumeAtFrame != nil
+        self.systemCallbackTimeout = systemCallbackTimeout
         self.systemOnlyQuietThreshold = systemOnlyQuietThreshold
         self.dualSystemQuietThreshold = dualSystemQuietThreshold
         self.midCallQuietWarningThreshold = midCallQuietWarningThreshold
@@ -1051,23 +1056,30 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
             reportFailure(CaptureError.message(message))
             return
         }
-        if let system, system.receivedFrames == 0, elapsed > 5 {
-            reportFailure(Self.missingSystemAudio)
-            return
-        }
 
         let wasQuietMic = quietMicWarning
         let wasQuietSystem = quietSystemWarning
         if microphone != nil, now - max(origin, lastMicSignal) >= 8 { quietMicWarning = true }
-        if let system, system.receivedFrames > 0 {
-            let stalled = now - system.lastReceivedTime > 5
+        if let system {
+            let callbacksQuiet = system.receivedFrames == 0 || now - system.lastReceivedTime > systemCallbackTimeout
             lazy var outputRunning = isOtherOutputRunning()
+            let stalled: Bool
+            // A tap can stay idle indefinitely. Time a stall from observed playback.
+            if callbacksQuiet && outputRunning {
+                let since = otherOutputActiveSince ?? now
+                otherOutputActiveSince = since
+                stalled = now - since >= systemCallbackTimeout
+                if stalled && system.receivedFrames == 0 { sawOtherOutputWithoutSystemFrames = true }
+            } else {
+                otherOutputActiveSince = nil
+                stalled = false
+            }
             if !systemReconnectInFlight {
                 let attemptsLeft = systemReconnectCountSinceSignal < maxReconnectsWithoutSignal
                 let cooldownOver = lastSystemReconnect == 0 || now - lastSystemReconnect >= reconnectCooldown
-                let afterDisruption = lastSystemDisruption > lastSystemSignal &&
+                let afterDisruption = !callbacksQuiet && lastSystemDisruption > lastSystemSignal &&
                     now - lastSystemDisruption >= postDisruptionReconnectDelay
-                let sustainedSilence = now - max(origin, lastSystemSignal) >= midCallReconnectDelay &&
+                let sustainedSilence = !callbacksQuiet && now - max(origin, lastSystemSignal) >= midCallReconnectDelay &&
                     (microphone == nil || lastMicSignal > origin || lastSystemSignal > origin)
                 if attemptsLeft, cooldownOver, let onSystemReconnectNeeded,
                    stalled || ((afterDisruption || sustainedSilence) && outputRunning) {
@@ -1075,13 +1087,15 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
                     systemReconnectCountSinceSignal += 1
                     lastSystemReconnect = now
                     onSystemReconnectNeeded()
-                } else if stalled, !attemptsLeft {
+                } else if stalled, !attemptsLeft || onSystemReconnectNeeded == nil {
                     if microphone == nil { reportFailure(Self.missingSystemAudio); return }
                     quietSystemWarning = true
                 }
             }
 
-            if lastSystemSignal == 0 {
+            if callbacksQuiet {
+                if systemReconnectFailed && outputRunning { quietSystemWarning = true }
+            } else if lastSystemSignal == 0 {
                 let threshold = microphone == nil ? systemOnlyQuietThreshold : dualSystemQuietThreshold
                 if elapsed >= threshold, microphone == nil || lastMicSignal > origin { quietSystemWarning = true }
             } else if !quietSystemWarning, systemReconnectFailed ||
@@ -1177,6 +1191,8 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
             track.receivedFrames += Int64(samples.count)
             track.lastReceivedTime = now
             if source == "system" {
+                otherOutputActiveSince = nil
+                sawOtherOutputWithoutSystemFrames = false
                 observeSystemAudio(samples, at: now)
             } else if source == "microphone", samples.contains(where: { abs($0) > 0.0001 }) {
                 lastMicSignal = now
@@ -1234,7 +1250,9 @@ private final class CaptureSink: NSObject, AVCaptureAudioDataOutputSampleBufferD
                             : tr("本次录音没有收到麦克风数据。请检查输入设备与麦克风权限。", "This recording received no microphone data. Check the input device and microphone permission.")
                         self.reportFailure(CaptureError.message(message))
                     }
-                    if padToNow, ending > 2, self.tracks["system"]?.receivedFrames == 0 {
+                    if padToNow, !self.failed, ending > 2, self.tracks["microphone"] == nil,
+                       self.tracks["system"]?.receivedFrames == 0,
+                       self.sawOtherOutputWithoutSystemFrames || self.isOtherOutputRunning() {
                         self.reportFailure(Self.missingSystemAudio)
                     }
                     self.finished = true

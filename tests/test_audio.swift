@@ -81,6 +81,7 @@
         try await checkChopReconnect(in: directory)
         try await checkSystemAudioSink(in: directory)
         try await checkSystemAudioWatchdog(in: directory)
+        try await checkPreMeetingStandby(in: directory)
         try await checkDisruptionReconnect(in: directory)
         try await checkMidCallSilence(in: directory)
         try await checkStalledReconnect(in: directory)
@@ -300,18 +301,87 @@
             await sink.finish(padToNow: false)
         }
 
-        for checkWhileRecording in [true, false] {
-            let sink = try CaptureSink(directory: directory.appendingPathComponent("tap-no-frames-\(checkWhileRecording)"), sources: .system)
-            var failures: [String] = []
-            sink.onFailure = { failures.append($0.localizedDescription) }
-            sink.onWarning = { _ in preconditionFailure("Missing callbacks must fail instead of warning") }
-            sink.setOriginToNow()
-            let now = CMClockGetTime(CMClockGetHostTimeClock()).seconds
-            if checkWhileRecording { sink.queue.async { sink.checkAudio(now: now + 5.1) } }
-            await sink.finish(padToNow: true, stoppedAt: now + 2.1)
-            precondition(failures.count == 1 && failures[0].contains(tr("没有收到系统音频数据", "No system audio data arrived")))
+        // A short take can finish before the first recovery attempt. A longer take
+        // can finish after playback ceases, while a requested reconnect is pending.
+        for playbackStopped in [false, true] {
+            let f = WatchdogFixture()
+            let folder = directory.appendingPathComponent("tap-empty-finish-\(playbackStopped)")
+            let sink = try f.makeSink(in: folder, mode: .system)
+            f.tick(sink, at: 100, system: nil)
+            if playbackStopped {
+                f.tick(sink, at: 105, system: nil)
+                precondition(f.requests == 1)
+                f.outputRunning = false
+                f.tick(sink, at: 106, system: nil)
+            }
+            precondition(f.failures.isEmpty && f.warnings.isEmpty)
+            await sink.finish(padToNow: true, stoppedAt: playbackStopped ? 107 : 102.1)
+            f.checkMissingSystemAudio()
         }
-        print("PASS: digital silence warns once, dual capture waits for microphone signal, system signal clears the warning, and missing callbacks fail")
+
+        for mode in [CaptureSourceMode.system, .both] {
+            let f = WatchdogFixture()
+            let folder = directory.appendingPathComponent("tap-no-handler-\(mode.rawValue)")
+            let sink = try f.makeSink(in: folder, mode: mode)
+            sink.onSystemReconnectNeeded = nil
+            f.tick(sink, at: 100, system: nil)
+            f.outputRunning = false
+            f.tick(sink, at: 104, system: nil)
+            f.outputRunning = true
+            f.tick(sink, at: 105, system: nil, mic: mode == .both)
+            f.tick(sink, at: 109.9, system: nil, mic: mode == .both)
+            precondition(f.failures.isEmpty && f.warnings.isEmpty, "Playback must be continuous for the timeout")
+            f.tick(sink, at: 110, system: nil, mic: mode == .both)
+            if mode == .system {
+                f.checkMissingSystemAudio()
+            } else {
+                precondition(f.failures.isEmpty && f.warnings.count == 1 && f.warnings[0] != nil)
+            }
+            await sink.finish(padToNow: true, stoppedAt: 111)
+            if mode == .both { precondition(f.failures.isEmpty) }
+        }
+        print("PASS: digital silence warns and clears on signal, and active playback with no callbacks is diagnosed during capture and at stop")
+    }
+
+    private static func checkPreMeetingStandby(in directory: URL) async throws {
+        for mode in [CaptureSourceMode.system, .both] {
+            let f = WatchdogFixture()
+            f.outputRunning = false
+            let folder = directory.appendingPathComponent("standby-\(mode.rawValue)")
+            let sink = try f.makeSink(in: folder, mode: mode)
+            for time in 100...160 {
+                f.tick(sink, at: Double(time), system: nil, mic: mode == .both)
+            }
+            await sink.finish(padToNow: true, stoppedAt: 161)
+            precondition(f.requests == 0 && f.warnings.isEmpty && f.failures.isEmpty)
+            let system = try Data(contentsOf: folder.appendingPathComponent("system.wav")).dropFirst(44)
+            precondition(system.count == 61 * 16_000 * 2 && system.allSatisfy { $0 == 0 })
+            if mode == .both {
+                let mic = try Data(contentsOf: folder.appendingPathComponent("microphone.wav")).dropFirst(44)
+                precondition(mic.count == system.count && mic.contains { $0 != 0 })
+            }
+        }
+
+        let f = WatchdogFixture()
+        let folder = directory.appendingPathComponent("delayed-meeting")
+        let sink = try f.makeSink(in: folder, mode: .both)
+        f.outputRunning = false
+        for time in 100..<130 {
+            f.tick(sink, at: Double(time), system: nil, mic: true)
+        }
+        f.outputRunning = true
+        f.tick(sink, at: 130, system: nil, mic: true)
+        f.tick(sink, at: 130.5, system: f.signal, mic: true)
+        await sink.finish(padToNow: true, stoppedAt: 131)
+        precondition(f.requests == 0 && f.warnings.isEmpty && f.failures.isEmpty)
+        let system = try Data(contentsOf: folder.appendingPathComponent("system.wav")).dropFirst(44)
+        let mic = try Data(contentsOf: folder.appendingPathComponent("microphone.wav")).dropFirst(44)
+        let onset = Int(30.5 * 16_000) * 2
+        precondition(system.count == 31 * 16_000 * 2 && mic.count == system.count)
+        precondition(system.prefix(onset).allSatisfy { $0 == 0 } && mic.prefix(onset).contains { $0 != 0 })
+        // The fixture's sine wave starts at zero and is nonzero on its second PCM16 frame.
+        precondition(system.dropFirst(onset).prefix(4).contains { $0 != 0 })
+        print("PASS: pre-meeting standby pads both timelines and delayed system audio starts at the playback timestamp")
     }
 
     // Advance the clock and feed real PCM independently of the wall clock and recording devices.
@@ -324,6 +394,10 @@
         var failures: [String] = []
         let signal = pcmBuffer(amplitudes: [0.5], interleaved: false, rate: 16_000, frames: 1_600)
         let silence = pcmBuffer(amplitudes: [0], interleaved: false, rate: 16_000, frames: 1_600)
+
+        func checkMissingSystemAudio() {
+            precondition(failures.count == 1 && failures[0].contains(tr("没有收到系统音频数据", "No system audio data arrived")))
+        }
 
         func makeSink(in folder: URL, mode: CaptureSourceMode) throws -> CaptureSink {
             let sink = try CaptureSink(directory: folder, sources: mode, midCallQuietWarningThreshold: 4,
@@ -491,36 +565,64 @@
 
     private static func checkStalledReconnect(in directory: URL) async throws {
         for mode in [CaptureSourceMode.system, .both] {
-            for reconnectFailed in [true, false] {
-                let f = WatchdogFixture()
-                f.outputRunning = false
-                let folder = directory.appendingPathComponent("stalled-\(mode.rawValue)-\(reconnectFailed)")
-                let sink = try f.makeSink(in: folder, mode: mode)
-                f.tick(sink, at: 100.25, system: f.signal)
-                f.tick(sink, at: 105.5, system: nil, mic: mode == .both)
-                precondition(f.requests == 1 && f.failures.isEmpty, "Stalled callbacks must request recovery first")
-                sink.completeSystemReconnect(succeeded: !reconnectFailed, at: 105.5)
-                if !reconnectFailed {
-                    f.tick(sink, at: 106.5, system: nil)
-                    precondition(f.requests == 2 && f.failures.isEmpty)
-                    sink.completeSystemReconnect(succeeded: true, at: 106.5)
+            for hadSystemFrames in [false, true] {
+                for reconnectFailed in [true, false] {
+                    let f = WatchdogFixture()
+                    let folder = directory.appendingPathComponent("stalled-\(mode.rawValue)-\(hadSystemFrames)-\(reconnectFailed)")
+                    let sink = try f.makeSink(in: folder, mode: mode)
+                    if hadSystemFrames {
+                        f.outputRunning = false
+                        f.tick(sink, at: 100.25, system: f.signal)
+                        for time in [105.5, 110, 115, 120] {
+                            f.tick(sink, at: time, system: nil, mic: mode == .both)
+                        }
+                        precondition(f.requests == 0 && f.warnings.isEmpty && f.failures.isEmpty)
+                    }
+                    let playback = hadSystemFrames ? 120.0 : 100.0
+                    f.outputRunning = true
+                    func tick(_ offset: Double) {
+                        f.tick(sink, at: playback + offset, system: nil, mic: mode == .both)
+                    }
+                    tick(0)
+                    tick(0.5)
+                    tick(4.9)
+                    precondition(f.requests == 0 && f.warnings.isEmpty && f.failures.isEmpty)
+                    tick(5.1)
+                    tick(5.2)
+                    precondition(f.requests == 1 && f.failures.isEmpty && f.warnings.isEmpty)
+                    sink.completeSystemReconnect(succeeded: !reconnectFailed, at: playback + 5.25)
+                    tick(6.2)
+                    precondition(f.requests == 1, "Cooldown must run from reconnect completion")
+                    if !reconnectFailed {
+                        precondition(f.failures.isEmpty && f.warnings.isEmpty)
+                        tick(6.25)
+                        precondition(f.requests == 2 && f.failures.isEmpty && f.warnings.isEmpty)
+                        sink.completeSystemReconnect(succeeded: true, at: playback + 6.25)
+                        tick(7.5)
+                        precondition(f.requests == 2)
+                    }
+                    if mode == .system {
+                        f.checkMissingSystemAudio()
+                    } else {
+                        precondition(f.failures.isEmpty && f.warnings.count == 1 && f.warnings[0] != nil)
+                    }
+                    tick(8)
+                    await sink.finish(padToNow: true, stoppedAt: playback + 9)
+                    if mode == .both {
+                        precondition(f.failures.isEmpty)
+                        let mic = try Data(contentsOf: folder.appendingPathComponent("microphone.wav")).dropFirst(44)
+                        let system = try Data(contentsOf: folder.appendingPathComponent("system.wav")).dropFirst(44)
+                        let duration = Int(playback - 100) + 9
+                        precondition(mic.count == duration * 16_000 * 2 && system.count == mic.count)
+                        precondition(mic.dropFirst((duration - 2) * 16_000 * 2).contains { $0 != 0 },
+                                     "Microphone audio after system reconnect failure was lost")
+                        if !hadSystemFrames { precondition(system.allSatisfy { $0 == 0 }) }
+                    }
+                    let tap = CoreAudioSystemTap(sink: sink)
+                    try await tap.stop()
+                    let revived = await tap.reconnect()
+                    precondition(!revived, "A late reconnect revived a stopped tap")
                 }
-                f.tick(sink, at: 107.5, system: nil, mic: mode == .both)
-                if mode == .system {
-                    precondition(f.failures.count == 1 && f.failures[0].contains(tr("没有收到系统音频数据", "No system audio data arrived")))
-                } else {
-                    precondition(f.failures.isEmpty && f.warnings.count == 1 && f.warnings[0] != nil)
-                }
-                await sink.finish(padToNow: false)
-                if mode == .both {
-                    let mic = try Data(contentsOf: folder.appendingPathComponent("microphone.wav"))
-                    precondition(mic.dropFirst(44 + 7 * 16_000 * 2).contains { $0 != 0 },
-                                 "Microphone audio after system reconnect failure was lost")
-                }
-                let tap = CoreAudioSystemTap(sink: sink)
-                try await tap.stop()
-                let revived = await tap.reconnect()
-                precondition(!revived, "A late reconnect revived a stopped tap")
             }
         }
         print("PASS: stalled callbacks reconnect first, and failed or exhausted retries preserve the microphone or fail system-only capture")

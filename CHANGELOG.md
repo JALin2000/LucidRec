@@ -9,6 +9,11 @@ Version 0.4.7 is the first public source snapshot; 0.4.8 adds the first unnotari
 - Disable Hugging Face telemetry and implicit token use in the command-line model installer as well as the app.
 - Correct the SwiftPM macOS deployment declaration for Swift tools 5.10.
 
+## 0.6.3
+
+- Fix dual-source and system-only recordings automatically stopping after ~5 seconds when started before a meeting begins (while no macOS application is outputting audio yet): allow CoreAudio Process Tap to remain cleanly in idle standby while `kAudioProcessPropertyIsRunningOutput` reports no active output, and begin capturing seamlessly aligned on the shared WAV timeline once playback starts.
+- Scope missing-callback and stalled-tap detection to continuous active system playback (`>= 5 s` with no callbacks), preserving microphone recording with a warning-only fallback in dual-source mode and avoiding false stop errors when ending a recording during idle standby.
+
 ## 0.6.2
 
 - Replace `ScreenCaptureKit` (`SCStream`) system-audio capture with a native **CoreAudio Process Tap** (`CATapDescription` + `AudioHardwareCreateProcessTap`) paired with an independent `AVCaptureSession` microphone, fixing silent `system.wav` recordings in Safari WebRTC / Google Meet with AirPods (`VPAUAggregateAudioDevice`) and requiring only macOS **System Audio Recording Only** permission (no Screen Recording permission).
